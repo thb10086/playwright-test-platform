@@ -77,7 +77,8 @@ router.post('/run/:scriptId', async (req, res) => {
     headless = true,
     stepInterval,
     timeout,
-    retryCount
+    retryCount,
+    environmentId
   } = req.body;
   
   try {
@@ -86,8 +87,9 @@ router.post('/run/:scriptId', async (req, res) => {
       SELECT s.*, p.base_url
       FROM scripts s
       JOIN projects p ON s.project_id = p.id
-      WHERE s.id = ? AND (p.user_id = ? OR p.user_id IS NULL)
-    `).get(scriptId, userId);
+      WHERE s.id = ? AND (p.user_id = ? OR p.user_id IS NULL
+                          OR p.id IN (SELECT project_id FROM project_members WHERE user_id = ?))
+    `).get(scriptId, userId, userId);
     
     if (!script) return res.status(404).json({ error: '脚本不存在' });
     
@@ -116,11 +118,39 @@ router.post('/run/:scriptId', async (req, res) => {
       preScriptId = settings.pre_script_id || null;
     }
     
+    // 环境切换：如果指定了environmentId，用该环境的base_url替换脚本中的URL
+    if (environmentId) {
+      const env = db.prepare('SELECT * FROM environments WHERE id = ? AND project_id = ?').get(environmentId, script.project_id);
+      if (env) {
+        // 将环境的base_url替换脚本中原有的base_url
+        const originalUrl = script.base_url;
+        if (originalUrl && env.base_url && originalUrl !== env.base_url) {
+          script.script_content = script.script_content.split(originalUrl).join(env.base_url);
+        }
+        // 合并环境变量（环境变量优先级高于项目设置的变量）
+        try {
+          const envSpecificVars = JSON.parse(env.variables || '{}');
+          envVars = { ...envVars, ...envSpecificVars };
+        } catch (_) {}
+        console.log(`使用环境 [${env.name}]: ${env.base_url}`);
+      }
+    }
+    
     executeScriptWithPreScript(executionId, script, io, headless, execConfig, preScriptId, envVars);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
+
+// 文件路径解析：将 setInputFiles 中的相对路径转为绝对路径
+function resolveFilePaths(content, testFilesDir) {
+  if (!content || !testFilesDir) return content;
+  return content.replace(/\.setInputFiles\(\s*['"]((?![a-zA-Z]:[\\/])(?![/\\])[^'"]+)['"]\s*\)/g, (match, filePath) => {
+    // 只处理相对路径（不以 / \ 或 C: 开头的）
+    const absolutePath = path.join(testFilesDir, filePath).replace(/\\/g, '/');
+    return `.setInputFiles('${absolutePath}')`;
+  });
+}
 
 // 环境变量替换：将 {{VAR_NAME}} 替换为实际值
 function replaceEnvVars(content, envVars) {
@@ -160,7 +190,8 @@ async function executeScriptWithPreScript(executionId, script, io, headless = tr
     if (preScriptId && preScriptId !== script.id) {
       const preScript = db.prepare('SELECT * FROM scripts WHERE id = ?').get(preScriptId);
       if (preScript) {
-        const preContent = replaceEnvVars(preScript.script_content, envVars);
+        const preTestFilesDir = path.join(__dirname, '../../data/test-files', script.project_id || '');
+        const preContent = resolveFilePaths(replaceEnvVars(preScript.script_content, envVars), preTestFilesDir);
         const preSteps = parseScriptSteps(preContent);
         console.log(`执行前置脚本 [${preScript.name}]，共 ${preSteps.length} 步`);
         for (const step of preSteps) {
@@ -177,7 +208,9 @@ async function executeScriptWithPreScript(executionId, script, io, headless = tr
     }
     
     // === 正式脚本执行 ===
-    const scriptContent = replaceEnvVars(script.script_content, envVars);
+    // 文件上传路径解析：将相对路径转为绝对路径（基于项目测试文件目录）
+    const testFilesDir = path.join(__dirname, '../../data/test-files', script.project_id || '');
+    const scriptContent = resolveFilePaths(replaceEnvVars(script.script_content, envVars), testFilesDir);
     const steps = parseScriptSteps(scriptContent);
     
     let stepNumber = 0;
@@ -339,14 +372,55 @@ function parseScriptSteps(scriptContent) {
       continue;
     }
     
+    // ===== 操作类型优先检测（必须在选择器检测之前） =====
+    // 这样可以正确处理 getByRole(...).setInputFiles() 等复合行
+
     // 解析 goto
     if (trimmedLine.includes('.goto(')) {
-      const match = trimmedLine.match(/\.goto\(['"``]([^'"`]+)['"``]/);
+      const match = trimmedLine.match(/\.goto\(['"`]([^'"`]+)['"`]/);
       if (match) {
         steps.push({ action: 'goto', value: match[1] });
       }
     }
-    // 解析 getByRole() - 支持 click, fill, press
+    // 解析 setInputFiles (文件上传) - 最高优先级，避免被 getByRole 等分支吞掉
+    else if (trimmedLine.includes('.setInputFiles(')) {
+      steps.push({ action: 'setInputFiles', rawLine: trimmedLine });
+    }
+    // 解析 waitAndClick 复合操作: waitFor + click 在同一行
+    else if (trimmedLine.includes('.waitFor(') && trimmedLine.includes('.click(')) {
+      steps.push({ action: 'waitAndClick', rawLine: trimmedLine });
+    }
+    // 解析 screenshot
+    else if (trimmedLine.includes('.screenshot(')) {
+      steps.push({ action: 'screenshot', rawLine: trimmedLine });
+    }
+    // 解析 waitForTimeout
+    else if (trimmedLine.includes('.waitForTimeout(') || trimmedLine.includes('waitForTimeout(')) {
+      const match = trimmedLine.match(/waitForTimeout\((\d+)\)/);
+      if (match) {
+        steps.push({ action: 'waitForTimeout', value: match[1] });
+      }
+    }
+    // 解析 waitForURL
+    else if (trimmedLine.includes('.waitForURL(')) {
+      const match = trimmedLine.match(/\.waitForURL\(['"`]([^'"`]+)['"`]/);
+      if (match) {
+        steps.push({ action: 'waitForURL', value: match[1] });
+      }
+    }
+    // 解析 waitForSelector
+    else if (trimmedLine.includes('.waitForSelector(')) {
+      const match = trimmedLine.match(/\.waitForSelector\(['"]([^'"]+)['"]/);
+      if (match) {
+        steps.push({ action: 'waitForSelector', selector: match[1] });
+      }
+    }
+    // 解析 waitFor (with state) - 必须在 getByText 之前，因为 getByText(...).waitFor() 也需要匹配
+    else if (trimmedLine.includes('.waitFor(')) {
+      steps.push({ action: 'waitFor', rawLine: trimmedLine });
+    }
+    // ===== 以下是选择器 + 操作类型联合检测 =====
+    // 解析 getByRole()
     else if (trimmedLine.includes('getByRole')) {
       const match = trimmedLine.match(/getByRole\(['"]([^'"]+)['"](?:,\s*\{[^}]*name:\s*['"]([^'"]+)['"])?/);
       if (match) {
@@ -359,10 +433,22 @@ function parseScriptSteps(scriptContent) {
         } else if (trimmedLine.includes('.press(')) {
           const pressMatch = trimmedLine.match(/\.press\(['"]([^'"]+)['"]/);
           steps.push({ action: 'press', selector, value: pressMatch?.[1] || '', rawLine: trimmedLine });
+        } else if (trimmedLine.includes('.hover(')) {
+          steps.push({ action: 'hover', selector, rawLine: trimmedLine });
+        } else if (trimmedLine.includes('.check(')) {
+          steps.push({ action: 'check', selector, rawLine: trimmedLine });
+        } else if (trimmedLine.includes('.uncheck(')) {
+          steps.push({ action: 'uncheck', selector, rawLine: trimmedLine });
+        } else if (trimmedLine.includes('.selectOption(')) {
+          const selMatch = trimmedLine.match(/\.selectOption\(['"]([^'"]*)['"]\)/);
+          steps.push({ action: 'select', selector, value: selMatch?.[1] || '', rawLine: trimmedLine });
+        } else {
+          // 兜底：未识别的操作也保留 rawLine
+          steps.push({ action: 'custom', rawLine: trimmedLine });
         }
       }
     }
-    // 解析 getByText() - 支持 click, fill
+    // 解析 getByText()
     else if (trimmedLine.includes('getByText')) {
       const match = trimmedLine.match(/getByText\(['"]([^'"]+)['"]/);
       if (match) {
@@ -372,10 +458,41 @@ function parseScriptSteps(scriptContent) {
         } else if (trimmedLine.includes('.fill(')) {
           const fillMatch = trimmedLine.match(/\.fill\(['"]([^'"]*)['"]/);
           steps.push({ action: 'fill', selector, value: fillMatch?.[1] || '', rawLine: trimmedLine });
+        } else if (trimmedLine.includes('.hover(')) {
+          steps.push({ action: 'hover', selector, rawLine: trimmedLine });
+        } else {
+          steps.push({ action: 'custom', rawLine: trimmedLine });
         }
       }
     }
-    // 解析 getByPlaceholder().fill() 或 .click()
+    // 解析 getByLabel()
+    else if (trimmedLine.includes('getByLabel')) {
+      const labelMatch = trimmedLine.match(/getByLabel\(['"]([^'"]+)['"]/);
+      if (labelMatch) {
+        const selector = `label=${labelMatch[1]}`;
+        if (trimmedLine.includes('.click(')) {
+          steps.push({ action: 'click', selector, rawLine: trimmedLine });
+        } else if (trimmedLine.includes('.fill(')) {
+          const fillMatch = trimmedLine.match(/\.fill\(['"]([^'"]*)['"]/);
+          steps.push({ action: 'fill', selector, value: fillMatch?.[1] || '', rawLine: trimmedLine });
+        } else if (trimmedLine.includes('.press(')) {
+          const pressMatch = trimmedLine.match(/\.press\(['"]([^'"]+)['"]/);
+          steps.push({ action: 'press', selector, value: pressMatch?.[1] || '', rawLine: trimmedLine });
+        } else if (trimmedLine.includes('.check(')) {
+          steps.push({ action: 'check', selector, rawLine: trimmedLine });
+        } else if (trimmedLine.includes('.uncheck(')) {
+          steps.push({ action: 'uncheck', selector, rawLine: trimmedLine });
+        } else if (trimmedLine.includes('.hover(')) {
+          steps.push({ action: 'hover', selector, rawLine: trimmedLine });
+        } else if (trimmedLine.includes('.selectOption(')) {
+          const selMatch = trimmedLine.match(/\.selectOption\(['"]([^'"]*)['"]\)/);
+          steps.push({ action: 'select', selector, value: selMatch?.[1] || '', rawLine: trimmedLine });
+        } else {
+          steps.push({ action: 'custom', rawLine: trimmedLine });
+        }
+      }
+    }
+    // 解析 getByPlaceholder()
     else if (trimmedLine.includes('getByPlaceholder')) {
       const placeholderMatch = trimmedLine.match(/getByPlaceholder\(['"]([^'"]+)['"]/);
       if (placeholderMatch) {
@@ -384,10 +501,12 @@ function parseScriptSteps(scriptContent) {
           steps.push({ action: 'fill', selector: `[placeholder="${placeholderMatch[1]}"]`, value: fillMatch?.[1] || '', rawLine: trimmedLine });
         } else if (trimmedLine.includes('.click(')) {
           steps.push({ action: 'click', selector: `[placeholder="${placeholderMatch[1]}"]`, rawLine: trimmedLine });
+        } else {
+          steps.push({ action: 'custom', rawLine: trimmedLine });
         }
       }
     }
-    // 解析 locator().click() 或 .fill()
+    // 解析 locator()
     else if (trimmedLine.includes('locator(')) {
       const locatorMatch = trimmedLine.match(/locator\(['"]([^'"]+)['"]/);
       if (locatorMatch) {
@@ -399,14 +518,24 @@ function parseScriptSteps(scriptContent) {
         } else if (trimmedLine.includes('.press(')) {
           const pressMatch = trimmedLine.match(/\.press\(['"]([^'"]+)['"]/);
           steps.push({ action: 'press', selector: locatorMatch[1], value: pressMatch?.[1] || '', rawLine: trimmedLine });
+        } else if (trimmedLine.includes('.hover(')) {
+          steps.push({ action: 'hover', selector: locatorMatch[1], rawLine: trimmedLine });
+        } else {
+          steps.push({ action: 'custom', rawLine: trimmedLine });
         }
       }
+    }
+    // 解析 hover (无选择器匹配的情况)
+    else if (trimmedLine.includes('.hover(')) {
+      steps.push({ action: 'hover', rawLine: trimmedLine });
     }
     // 解析普通 click
     else if (trimmedLine.includes('.click(')) {
       const match = trimmedLine.match(/\.click\(['"]([^'"]+)['"]/);
       if (match) {
         steps.push({ action: 'click', selector: match[1] });
+      } else {
+        steps.push({ action: 'click', rawLine: trimmedLine });
       }
     }
     // 解析 fill
@@ -430,119 +559,156 @@ function parseScriptSteps(scriptContent) {
         steps.push({ action: 'press', value: match[1] });
       }
     }
-    // 解析 waitForSelector
-    else if (trimmedLine.includes('.waitForSelector(')) {
-      const match = trimmedLine.match(/\.waitForSelector\(['"]([^'"]+)['"]/);
-      if (match) {
-        steps.push({ action: 'waitForSelector', selector: match[1] });
-      }
-    }
-    // 解析 waitForTimeout
-    else if (trimmedLine.includes('.waitForTimeout(') || trimmedLine.includes('waitForTimeout(')) {
-      const match = trimmedLine.match(/waitForTimeout\((\d+)\)/);
-      if (match) {
-        steps.push({ action: 'waitForTimeout', value: match[1] });
-      }
-    }
-    // 解析 waitForURL
-    else if (trimmedLine.includes('.waitForURL(')) {
-      const match = trimmedLine.match(/\.waitForURL\(['"``]([^'"`]+)['"``]/);
-      if (match) {
-        steps.push({ action: 'waitForURL', value: match[1] });
-      }
+    // 兜底：包含 await page. 的未知行也保留
+    else if (trimmedLine.includes('await page.') || trimmedLine.includes('await context.')) {
+      steps.push({ action: 'custom', rawLine: trimmedLine });
     }
   }
   
   return steps;
 }
 
+// 智能文件上传：先尝试原始locator，失败则查找页面上的 input[type=file]
+async function smartSetInputFiles(page, locator, filePath, timeout = 30000) {
+  // 策略1: 直接在目标元素上 setInputFiles（仅对 input[type=file] 有效）
+  try {
+    await locator.setInputFiles(filePath);
+    console.log('文件上传成功 (直接locator):', filePath);
+    return;
+  } catch (e) {
+    console.log('直接setInputFiles失败，尝试查找input[type=file]:', e.message);
+  }
+
+  // 策略2: 查找页面上所有 input[type=file] 并使用
+  const fileInputs = page.locator('input[type="file"]');
+  const count = await fileInputs.count();
+  console.log(`页面上找到 ${count} 个 input[type=file]`);
+
+  if (count === 1) {
+    await fileInputs.setInputFiles(filePath);
+    console.log('文件上传成功 (唯一input[type=file]):', filePath);
+    return;
+  }
+
+  if (count > 1) {
+    // 多个时使用最后一个（通常是当前活动的上传组件）
+    await fileInputs.last().setInputFiles(filePath);
+    console.log('文件上传成功 (最后一个input[type=file]):', filePath);
+    return;
+  }
+
+  // 策略3: 某些框架动态创建 file input，等待一下再找
+  await page.waitForTimeout(500);
+  const retryInputs = page.locator('input[type="file"]');
+  const retryCount = await retryInputs.count();
+  if (retryCount > 0) {
+    await retryInputs.last().setInputFiles(filePath);
+    console.log('文件上传成功 (延迟查找input[type=file]):', filePath);
+    return;
+  }
+
+  throw new Error(`文件上传失败: 页面上未找到 input[type=file] 元素，无法上传 ${filePath}`);
+}
+
+// 从rawLine中构建完整的Playwright locator（支持 .filter / .nth / .first / .last 等链式调用）
+function buildLocatorFromRawLine(page, rawLine) {
+  let locator = null;
+
+  // 1. 基础 locator 构建
+  if (rawLine.includes('getByRole')) {
+    const m = rawLine.match(/getByRole\(['"]([^'"]+)['"](?:,\s*\{\s*name:\s*['"]([^'"]+)['"]\s*\})?/);
+    if (m) locator = page.getByRole(m[1], m[2] ? { name: m[2] } : undefined);
+  } else if (rawLine.includes('getByLabel')) {
+    const m = rawLine.match(/getByLabel\(['"]([^'"]+)['"]/);
+    if (m) locator = page.getByLabel(m[1]);
+  } else if (rawLine.includes('getByText')) {
+    const m = rawLine.match(/getByText\(['"]([^'"]+)['"]/);
+    if (m) locator = page.getByText(m[1]);
+  } else if (rawLine.includes('getByPlaceholder')) {
+    const m = rawLine.match(/getByPlaceholder\(['"]([^'"]+)['"]/);
+    if (m) locator = page.getByPlaceholder(m[1]);
+  } else if (rawLine.includes('locator(')) {
+    const m = rawLine.match(/locator\(['"]([^'"]+)['"]\)/);
+    if (m) locator = page.locator(m[1]);
+  }
+
+  if (!locator) return null;
+
+  // 2. 链式调用处理: .filter({ hasText: '...' })
+  const filterMatch = rawLine.match(/\.filter\(\s*\{\s*hasText:\s*['"]([^'"]+)['"]\s*\}\s*\)/);
+  if (filterMatch) {
+    locator = locator.filter({ hasText: filterMatch[1] });
+  }
+
+  // 3. .nth() / .first() / .last()
+  const nthMatch = rawLine.match(/\.nth\((\d+)\)/);
+  if (nthMatch) {
+    locator = locator.nth(parseInt(nthMatch[1]));
+  }
+  if (rawLine.includes('.first()')) {
+    locator = locator.first();
+  } else if (rawLine.includes('.last()')) {
+    locator = locator.last();
+  }
+
+  return locator;
+}
+
 // 执行单个步骤
 async function executeStep(page, step, baseUrl, timeout = 30000) {
   
-  // 如果有rawLine，尝试直接执行（用于复杂的Playwright语句）
+  // 如果有rawLine，使用统一的 locator 构建器执行
   if (step.rawLine) {
-    try {
-      // 提取并执行await语句
-      const rawLine = step.rawLine.replace(/^await\s+/, '');
-      console.log('执行原始行:', rawLine);
-      
-      // 处理 getByRole, getByText, getByPlaceholder 等
-      if (rawLine.includes('getByRole')) {
-        const roleMatch = rawLine.match(/getByRole\(['"]([^'"]+)['"](?:,\s*\{\s*name:\s*['"]([^'"]+)['"]\s*\})?/);
-        if (roleMatch) {
-          let locator = page.getByRole(roleMatch[1], roleMatch[2] ? { name: roleMatch[2] } : undefined);
-          // 处理 .nth() 链式调用
-          const nthMatch = rawLine.match(/\.nth\((\d+)\)/);
-          if (nthMatch) {
-            locator = locator.nth(parseInt(nthMatch[1]));
+    const rawLine = step.rawLine.replace(/^await\s+/, '');
+    console.log('执行原始行:', rawLine);
+
+    // 使用统一构建器获取 locator（支持 .filter / .nth / .first / .last 等链式调用）
+    const locator = buildLocatorFromRawLine(page, rawLine);
+
+    if (locator) {
+      try {
+        // 根据操作类型执行
+        if (rawLine.includes('.setInputFiles(')) {
+          const fileMatch = rawLine.match(/\.setInputFiles\(['"]([^'"]*)['"]\)/);
+          if (fileMatch) {
+            await smartSetInputFiles(page, locator, fileMatch[1], timeout);
+            return;
           }
-          if (rawLine.includes('.click(')) {
-            await locator.click({ timeout });
-          } else if (rawLine.includes('.fill(')) {
-            const fillMatch = rawLine.match(/\.fill\(['"]([^'"]*)['"]\)/);
-            await locator.fill(fillMatch?.[1] || '', { timeout });
-          } else if (rawLine.includes('.press(')) {
-            const pressMatch = rawLine.match(/\.press\(['"]([^'"]+)['"]\)/);
-            await locator.press(pressMatch?.[1] || '', { timeout });
-          }
+        } else if (rawLine.includes('.click(')) {
+          await locator.click({ timeout });
+          return;
+        } else if (rawLine.includes('.fill(')) {
+          const fillMatch = rawLine.match(/\.fill\(['"]([^'"]*)['"]\)/);
+          await locator.fill(fillMatch?.[1] || '', { timeout });
+          return;
+        } else if (rawLine.includes('.press(')) {
+          const pressMatch = rawLine.match(/\.press\(['"]([^'"]+)['"]\)/);
+          await locator.press(pressMatch?.[1] || '', { timeout });
+          return;
+        } else if (rawLine.includes('.hover(')) {
+          await locator.hover({ timeout });
+          return;
+        } else if (rawLine.includes('.check(')) {
+          await locator.check({ timeout });
+          return;
+        } else if (rawLine.includes('.uncheck(')) {
+          await locator.uncheck({ timeout });
+          return;
+        } else if (rawLine.includes('.selectOption(')) {
+          const selMatch = rawLine.match(/\.selectOption\(['"]([^'"]*)['"]\)/);
+          await locator.selectOption(selMatch?.[1] || '', { timeout });
+          return;
+        } else if (rawLine.includes('.waitFor(')) {
+          const stateMatch = rawLine.match(/state:\s*['"]([^'"]+)['"]/);
+          const timeoutMatch = rawLine.match(/timeout:\s*(\d+)/);
+          await locator.waitFor({ state: stateMatch?.[1] || 'visible', timeout: timeoutMatch ? parseInt(timeoutMatch[1]) : timeout });
           return;
         }
+      } catch (e) {
+        console.log('通过locator执行失败，尝试基本操作:', e.message);
+        // 对于 setInputFiles 失败，不要吞掉错误，直接抛出（smartSetInputFiles 内部已有完整回退）
+        if (rawLine.includes('.setInputFiles(')) throw e;
       }
-      
-      if (rawLine.includes('getByText')) {
-        const textMatch = rawLine.match(/getByText\(['"]([^'"]+)['"]/);
-        if (textMatch) {
-          const locator = page.getByText(textMatch[1]);
-          if (rawLine.includes('.click(')) {
-            await locator.click({ timeout });
-          }
-          return;
-        }
-      }
-      
-      if (rawLine.includes('getByPlaceholder')) {
-        const placeholderMatch = rawLine.match(/getByPlaceholder\(['"]([^'"]+)['"]/);
-        if (placeholderMatch) {
-          const locator = page.getByPlaceholder(placeholderMatch[1]);
-          if (rawLine.includes('.click(')) {
-            await locator.click({ timeout });
-          } else if (rawLine.includes('.fill(')) {
-            const fillMatch = rawLine.match(/\.fill\(['"]([^'"]*)['"]\)/);
-            await locator.fill(fillMatch?.[1] || '', { timeout });
-          }
-          return;
-        }
-      }
-      
-      if (rawLine.includes('locator(')) {
-        const locatorMatch = rawLine.match(/locator\(['"]([^'"]+)['"]\)/);
-        if (locatorMatch) {
-          let locator = page.locator(locatorMatch[1]);
-          // 处理 .nth() 链式调用
-          const nthMatch = rawLine.match(/\.nth\((\d+)\)/);
-          if (nthMatch) {
-            locator = locator.nth(parseInt(nthMatch[1]));
-          }
-          // 处理 .first() 和 .last()
-          if (rawLine.includes('.first()')) {
-            locator = locator.first();
-          } else if (rawLine.includes('.last()')) {
-            locator = locator.last();
-          }
-          if (rawLine.includes('.click(')) {
-            await locator.click({ timeout });
-          } else if (rawLine.includes('.fill(')) {
-            const fillMatch = rawLine.match(/\.fill\(['"]([^'"]*)['"]\)/);
-            await locator.fill(fillMatch?.[1] || '', { timeout });
-          } else if (rawLine.includes('.press(')) {
-            const pressMatch = rawLine.match(/\.press\(['"]([^'"]+)['"]\)/);
-            await locator.press(pressMatch?.[1] || '', { timeout });
-          }
-          return;
-        }
-      }
-    } catch (e) {
-      console.log('执行原始行失败，尝试基本操作:', e.message);
     }
   }
   
@@ -605,6 +771,76 @@ async function executeStep(page, step, baseUrl, timeout = 30000) {
       await page.waitForURL(step.value, { timeout });
       break;
       
+    case 'hover':
+      if (step.selector) {
+        try {
+          if (step.selector.startsWith('role=')) {
+            const [, role, name] = step.selector.match(/role=(\w+)\[name="([^"]*)"\]/) || [];
+            if (role) await page.getByRole(role, name ? { name } : undefined).hover({ timeout });
+          } else if (step.selector.startsWith('text=')) {
+            await page.getByText(step.selector.replace('text=', '')).hover({ timeout });
+          } else {
+            await page.locator(step.selector).hover({ timeout });
+          }
+        } catch (e) {
+          await page.locator(step.selector).hover({ timeout });
+        }
+      }
+      break;
+
+    case 'setInputFiles': {
+      // rawLine处理失败时的回退：从rawLine提取文件路径，直接查找 input[type=file]
+      const fileMatch = step.rawLine?.match(/\.setInputFiles\(['"]([^'"]*)['"]\)/);
+      if (fileMatch && fileMatch[1]) {
+        console.log('setInputFiles 回退执行，文件:', fileMatch[1]);
+        await smartSetInputFiles(page, page.locator('body'), fileMatch[1], timeout);
+      } else {
+        console.log('setInputFiles 无法提取文件路径，rawLine:', step.rawLine);
+      }
+      break;
+    }
+
+    case 'screenshot':
+      await page.screenshot({ path: step.value || 'screenshot.png' });
+      break;
+
+    case 'waitFor':
+      // waitFor with state - handled by rawLine
+      break;
+
+    case 'waitAndClick': {
+      // 复合操作：等待元素出现 + 立即点击
+      if (step.rawLine) {
+        const locator = buildLocatorFromRawLine(page, step.rawLine.replace(/^await\s+/, ''));
+        if (locator) {
+          const stateMatch = step.rawLine.match(/state:\s*['"]([^'"]+)['"]/);
+          const timeoutMatch = step.rawLine.match(/timeout:\s*(\d+)/);
+          const waitTimeout = timeoutMatch ? parseInt(timeoutMatch[1]) : timeout;
+          await locator.waitFor({ state: stateMatch?.[1] || 'visible', timeout: waitTimeout });
+          await locator.click({ timeout });
+        }
+      } else if (step.selector) {
+        // 从可视化编辑器生成的步骤
+        let locator;
+        if (step.selector.startsWith('role=')) {
+          const [, role, name] = step.selector.match(/role=(\w+)\[name="([^"]*)"\]/) || [];
+          locator = role ? page.getByRole(role, name ? { name } : undefined) : page.locator(step.selector);
+        } else if (step.selector.startsWith('text=')) {
+          locator = page.getByText(step.selector.replace('text=', ''));
+        } else if (step.selector.startsWith('page.')) {
+          locator = buildLocatorFromRawLine(page, step.selector);
+        } else {
+          locator = page.locator(step.selector);
+        }
+        if (locator) {
+          const waitTimeout = step.waitTimeout ? parseInt(step.waitTimeout) : timeout;
+          await locator.waitFor({ state: step.waitState || 'visible', timeout: waitTimeout });
+          await locator.click({ timeout });
+        }
+      }
+      break;
+    }
+
     default:
       console.log(`未知操作: ${step.action}`);
   }

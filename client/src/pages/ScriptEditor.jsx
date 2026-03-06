@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
-import { ArrowLeft, Save, Eye, EyeOff, Code, GitBranch, Loader2 } from 'lucide-react';
+import { ArrowLeft, Save, Eye, EyeOff, Code, GitBranch, Loader2, Globe, Download } from 'lucide-react';
 import toast from 'react-hot-toast';
 import StepFlowEditor from '../components/StepFlowEditor';
 import { api } from '../utils/api';
@@ -19,7 +19,8 @@ export default function ScriptEditor() {
     timeout: 30000,
     retry_count: 0
   });
-  const [stepConfigs, setStepConfigs] = useState([]);
+  const [environments, setEnvironments] = useState([]);
+  const [activeEnvId, setActiveEnvId] = useState('');
 
   useEffect(() => {
     fetchScript();
@@ -35,6 +36,13 @@ export default function ScriptEditor() {
         timeout: data.timeout || 30000,
         retry_count: data.retry_count || 0
       });
+      // 获取环境列表
+      try {
+        const envs = await api.get(`/api/environments/${data.project_id}`);
+        setEnvironments(envs);
+        const def = envs.find(e => e.is_default);
+        if (def) setActiveEnvId(def.id);
+      } catch (_) {}
     } catch (error) {
       toast.error(error.message);
       navigate('/projects');
@@ -61,6 +69,46 @@ export default function ScriptEditor() {
     }
   };
 
+  const handleExportJSON = async () => {
+    try {
+      const token = localStorage.getItem('token');
+      const resp = await fetch(`/api/scripts/${id}/export`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (!resp.ok) throw new Error('导出失败');
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${script?.name || 'script'}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast.success('脚本已导出为 JSON');
+    } catch (e) {
+      toast.error(e.message);
+    }
+  };
+
+  const handleExportJS = async () => {
+    try {
+      const token = localStorage.getItem('token');
+      const resp = await fetch(`/api/scripts/${id}/export/js`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (!resp.ok) throw new Error('导出失败');
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${script?.name || 'script'}.js`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast.success('脚本已导出为 .js 文件');
+    } catch (e) {
+      toast.error(e.message);
+    }
+  };
+
   const handleRun = async (headless = true) => {
     await handleSave();
     
@@ -70,7 +118,8 @@ export default function ScriptEditor() {
         headless,
         stepInterval: config.step_interval,
         timeout: config.timeout,
-        retryCount: config.retry_count
+        retryCount: config.retry_count,
+        environmentId: activeEnvId || undefined
       });
       toast.success(headless ? '脚本开始静默执行' : '脚本开始可视化执行');
       navigate(`/executions/${data.executionId}`);
@@ -79,11 +128,6 @@ export default function ScriptEditor() {
     } finally {
       setRunning(false);
     }
-  };
-
-  // 处理步骤配置变更
-  const handleStepsChange = (steps) => {
-    setStepConfigs(steps);
   };
 
   if (loading) {
@@ -121,6 +165,23 @@ export default function ScriptEditor() {
           
           {/* 操作按钮 */}
           <div className="flex items-center gap-3">
+            {/* 环境选择 */}
+            {environments.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                <Globe size={14} className="text-gray-400" />
+                <select
+                  value={activeEnvId}
+                  onChange={(e) => setActiveEnvId(e.target.value)}
+                  className="text-sm border rounded-lg px-2 py-1.5 bg-white"
+                  title="选择执行环境"
+                >
+                  <option value="">默认环境</option>
+                  {environments.map(env => (
+                    <option key={env.id} value={env.id}>{env.name} ({env.base_url})</option>
+                  ))}
+                </select>
+              </div>
+            )}
             <button 
               onClick={handleSave}
               disabled={saving}
@@ -129,6 +190,21 @@ export default function ScriptEditor() {
               {saving ? <Loader2 size={18} className="animate-spin" /> : <Save size={18} />}
               {saving ? '保存中...' : '保存'}
             </button>
+            {/* 导出下拉 */}
+            <div className="relative group/export">
+              <button className="btn btn-secondary" title="导出脚本">
+                <Download size={18} />
+                导出
+              </button>
+              <div className="absolute right-0 top-full mt-1 bg-white border border-gray-200 rounded-lg shadow-lg py-1 w-48 hidden group-hover/export:block z-50">
+                <button onClick={handleExportJSON} className="w-full text-left px-4 py-2 text-sm hover:bg-gray-50">
+                  导出为 JSON（含配置）
+                </button>
+                <button onClick={handleExportJS} className="w-full text-left px-4 py-2 text-sm hover:bg-gray-50">
+                  导出为 .js 脚本
+                </button>
+              </div>
+            </div>
             <div className="h-6 w-px bg-gray-300" />
             <button 
               onClick={() => handleRun(true)}
@@ -187,7 +263,8 @@ export default function ScriptEditor() {
             scriptContent={content}
             config={config}
             onConfigChange={setConfig}
-            onStepsChange={handleStepsChange}
+            onContentChange={setContent}
+            projectId={script?.project_id}
           />
         ) : (
           <div className="h-full flex flex-col">

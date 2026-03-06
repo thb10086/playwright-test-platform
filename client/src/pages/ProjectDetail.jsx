@@ -3,7 +3,8 @@ import { useParams, Link, useNavigate } from 'react-router-dom';
 import { 
   ArrowLeft, Plus, Play, Edit, Trash2, Video, CheckCircle2, XCircle, Clock,
   FileCode2, X, PlayCircle, Loader2, RefreshCw, Eye, EyeOff,
-  Settings, Variable, ListChecks, ChevronUp, ChevronDown, Save
+  Settings, Variable, ListChecks, ChevronUp, ChevronDown, Save, FolderOpen, Upload,
+  Globe, Users, UserPlus, Shield, Crown, Search, Download, FileUp
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { api } from '../utils/api';
@@ -39,10 +40,171 @@ export default function ProjectDetail() {
   const [editingSuite, setEditingSuite] = useState(null);
   const [suiteForm, setSuiteForm] = useState({ name: '', description: '', script_ids: [], use_pre_script: true });
   const [suiteRunning, setSuiteRunning] = useState(null);
+  // 测试文件
+  const [testFiles, setTestFiles] = useState([]);
+  const [uploading, setUploading] = useState(false);
+  // 环境管理
+  const [environments, setEnvironments] = useState([]);
+  const [showEnvModal, setShowEnvModal] = useState(false);
+  const [editingEnv, setEditingEnv] = useState(null);
+  const [envForm, setEnvForm] = useState({ name: '', base_url: '', color: '#3b82f6', is_default: false, variables: {} });
+  const [activeEnvId, setActiveEnvId] = useState('');
+  // 成员管理
+  const [members, setMembers] = useState([]);
+  const [memberSearch, setMemberSearch] = useState('');
+  const [searchResults, setSearchResults] = useState([]);
+  const [addingMember, setAddingMember] = useState(false);
+  const [newMemberRole, setNewMemberRole] = useState('member');
 
   useEffect(() => {
     fetchProjectData();
+    fetchTestFiles();
+    fetchEnvironments();
+    fetchMembers();
   }, [id]);
+
+  const fetchTestFiles = async () => {
+    try {
+      const files = await api.get(`/api/testfiles/${id}`);
+      setTestFiles(files);
+    } catch (e) { /* ignore */ }
+  };
+
+  const handleUploadFiles = async (e) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    setUploading(true);
+    try {
+      const formData = new FormData();
+      for (let i = 0; i < files.length; i++) formData.append('files', files[i]);
+      const token = localStorage.getItem('token');
+      const res = await fetch(`/api/testfiles/${id}/upload`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${token}` },
+        body: formData
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
+      toast.success(data.message);
+      fetchTestFiles();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setUploading(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleDeleteFile = async (filename) => {
+    if (!confirm(`确定删除文件 "${filename}"？`)) return;
+    try {
+      await api.delete(`/api/testfiles/${id}/${encodeURIComponent(filename)}`);
+      toast.success('文件已删除');
+      fetchTestFiles();
+    } catch (err) {
+      toast.error(err.message);
+    }
+  };
+
+  // === 环境管理 ===
+  const fetchEnvironments = async () => {
+    try {
+      const data = await api.get(`/api/environments/${id}`);
+      setEnvironments(data);
+      const def = data.find(e => e.is_default);
+      if (def) setActiveEnvId(def.id);
+    } catch (_) {}
+  };
+
+  const handleSaveEnv = async (e) => {
+    e.preventDefault();
+    try {
+      if (editingEnv) {
+        await api.put(`/api/environments/${id}/${editingEnv.id}`, envForm);
+        toast.success('环境已更新');
+      } else {
+        await api.post(`/api/environments/${id}`, envForm);
+        toast.success('环境已创建');
+      }
+      setShowEnvModal(false);
+      setEditingEnv(null);
+      setEnvForm({ name: '', base_url: '', color: '#3b82f6', is_default: false, variables: {} });
+      fetchEnvironments();
+    } catch (error) {
+      toast.error(error.message);
+    }
+  };
+
+  const handleDeleteEnv = async (envId) => {
+    if (!confirm('确定删除该环境？')) return;
+    try {
+      await api.delete(`/api/environments/${id}/${envId}`);
+      toast.success('环境已删除');
+      if (activeEnvId === envId) setActiveEnvId('');
+      fetchEnvironments();
+    } catch (error) {
+      toast.error(error.message);
+    }
+  };
+
+  const openEditEnvModal = (env) => {
+    setEditingEnv(env);
+    setEnvForm({ name: env.name, base_url: env.base_url, color: env.color || '#3b82f6', is_default: !!env.is_default, variables: env.variables || {} });
+    setShowEnvModal(true);
+  };
+
+  // === 成员管理 ===
+  const fetchMembers = async () => {
+    try {
+      const data = await api.get(`/api/members/${id}`);
+      setMembers(data);
+    } catch (_) {}
+  };
+
+  const handleSearchUsers = async (query) => {
+    setMemberSearch(query);
+    if (query.length < 1) { setSearchResults([]); return; }
+    try {
+      const data = await api.get(`/api/members/${id}/search/${encodeURIComponent(query)}`);
+      setSearchResults(data);
+    } catch (_) { setSearchResults([]); }
+  };
+
+  const handleAddMember = async (username) => {
+    setAddingMember(true);
+    try {
+      const data = await api.post(`/api/members/${id}`, { username, role: newMemberRole });
+      toast.success(data.message);
+      setMemberSearch('');
+      setSearchResults([]);
+      fetchMembers();
+    } catch (error) {
+      toast.error(error.message);
+    } finally {
+      setAddingMember(false);
+    }
+  };
+
+  const handleUpdateMemberRole = async (memberId, role) => {
+    try {
+      await api.put(`/api/members/${id}/${memberId}`, { role });
+      toast.success('角色已更新');
+      fetchMembers();
+    } catch (error) {
+      toast.error(error.message);
+    }
+  };
+
+  const handleRemoveMember = async (memberId, name) => {
+    if (!confirm(`确定移除成员 ${name}？`)) return;
+    try {
+      await api.delete(`/api/members/${id}/${memberId}`);
+      toast.success('成员已移除');
+      fetchMembers();
+    } catch (error) {
+      toast.error(error.message);
+    }
+  };
 
   // 打开批量执行弹窗
   const openBatchModal = () => {
@@ -268,6 +430,74 @@ export default function ProjectDetail() {
     }
   };
 
+  // ===== 导入导出 =====
+  const handleExportAllScripts = async () => {
+    try {
+      const token = localStorage.getItem('token');
+      const resp = await fetch(`/api/scripts/project/${id}/export`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (!resp.ok) throw new Error('导出失败');
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${project?.name || 'project'}-scripts.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast.success(`已导出 ${scripts.length} 个脚本`);
+    } catch (e) {
+      toast.error(e.message);
+    }
+  };
+
+  const handleImportScripts = () => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = '.json,.js';
+    input.multiple = true;
+    input.onchange = async (e) => {
+      const files = Array.from(e.target.files);
+      if (files.length === 0) return;
+      
+      let totalImported = 0;
+      for (const file of files) {
+        try {
+          const text = await file.text();
+          
+          if (file.name.endsWith('.json')) {
+            const data = JSON.parse(text);
+            // 判断是项目级批量导出还是单个脚本
+            if (data._format === 'playwright-test-platform-project-scripts' && data.scripts) {
+              const resp = await api.post(`/api/scripts/project/${id}/import`, { scripts: data.scripts });
+              totalImported += resp.scripts?.length || 0;
+            } else if (data._format === 'playwright-test-platform-script' || data.script_content) {
+              const resp = await api.post(`/api/scripts/project/${id}/import`, { script: data });
+              totalImported += resp.scripts?.length || 0;
+            } else {
+              toast.error(`${file.name}: 无法识别的JSON格式`);
+            }
+          } else if (file.name.endsWith('.js')) {
+            // 纯 .js 文件导入
+            const scriptName = file.name.replace('.js', '');
+            const resp = await api.post(`/api/scripts/project/${id}/import`, {
+              script: { name: scriptName, script_content: text }
+            });
+            totalImported += resp.scripts?.length || 0;
+          }
+        } catch (err) {
+          toast.error(`导入 ${file.name} 失败: ${err.message}`);
+        }
+      }
+      
+      if (totalImported > 0) {
+        toast.success(`成功导入 ${totalImported} 个脚本`);
+        fetchProjectData();
+      }
+    };
+    input.click();
+  };
+
   const handleRunScript = async (scriptId, headless = true) => {
     try {
       const data = await api.post(`/api/executions/run/${scriptId}`, { headless });
@@ -343,6 +573,9 @@ export default function ProjectDetail() {
         {[
           { key: 'scripts', label: '测试脚本', icon: FileCode2, count: scripts.length },
           { key: 'suites', label: '测试套件', icon: ListChecks, count: suites.length },
+          { key: 'testfiles', label: '测试文件', icon: FolderOpen, count: testFiles.length },
+          { key: 'environments', label: '环境管理', icon: Globe, count: environments.length },
+          { key: 'members', label: '成员管理', icon: Users, count: members.length },
           { key: 'settings', label: '项目设置', icon: Settings },
         ].map(tab => (
           <button
@@ -369,7 +602,11 @@ export default function ProjectDetail() {
               {preScriptName && <span className="bg-amber-50 text-amber-700 px-2 py-1 rounded text-xs mr-2">前置脚本: {preScriptName}</span>}
               共 {scripts.length} 个脚本
             </p>
-            <button onClick={openBatchModal} disabled={scripts.length === 0} className="btn btn-warning text-sm"><PlayCircle size={16} />批量执行</button>
+            <div className="flex items-center gap-2">
+              <button onClick={handleImportScripts} className="btn btn-secondary text-sm" title="导入脚本文件（.json 或 .js）"><FileUp size={16} />导入</button>
+              <button onClick={handleExportAllScripts} disabled={scripts.length === 0} className="btn btn-secondary text-sm" title="导出所有脚本"><Download size={16} />导出全部</button>
+              <button onClick={openBatchModal} disabled={scripts.length === 0} className="btn btn-warning text-sm"><PlayCircle size={16} />批量执行</button>
+            </div>
           </div>
 
           {scripts.length === 0 ? (
@@ -458,6 +695,291 @@ export default function ProjectDetail() {
             </div>
           )}
         </>
+      )}
+
+      {/* === Tab: Test Files === */}
+      {activeTab === 'testfiles' && (
+        <div>
+          <div className="flex items-center justify-between mb-4">
+            <div>
+              <p className="text-sm text-gray-500">共 {testFiles.length} 个测试文件</p>
+              <p className="text-xs text-gray-400 mt-1">上传测试用的文件（如Word、PDF等），脚本中使用 <code className="bg-gray-100 px-1 rounded">setInputFiles('文件名')</code> 引用，执行时自动解析为绝对路径。</p>
+            </div>
+            <label className={`btn btn-primary text-sm cursor-pointer ${uploading ? 'opacity-50' : ''}`}>
+              {uploading ? <Loader2 size={16} className="animate-spin" /> : <Upload size={16} />}
+              {uploading ? '上传中...' : '上传文件'}
+              <input type="file" multiple className="hidden" onChange={handleUploadFiles} disabled={uploading} />
+            </label>
+          </div>
+
+          {testFiles.length === 0 ? (
+            <div className="card text-center py-16">
+              <FolderOpen size={48} className="mx-auto text-gray-300 mb-4" />
+              <h3 className="text-lg font-medium text-gray-600">暂无测试文件</h3>
+              <p className="text-gray-400 mt-2">上传测试需要用到的文件（如招标文件、图片等），脚本执行时会自动使用</p>
+            </div>
+          ) : (
+            <div className="card">
+              <table className="w-full text-sm">
+                <thead className="bg-gray-50">
+                  <tr>
+                    <th className="px-4 py-3 text-left font-medium text-gray-600">文件名</th>
+                    <th className="px-4 py-3 text-left font-medium text-gray-600">大小</th>
+                    <th className="px-4 py-3 text-left font-medium text-gray-600">脚本引用</th>
+                    <th className="px-4 py-3 text-left font-medium text-gray-600">更新时间</th>
+                    <th className="px-4 py-3 w-16"></th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  {testFiles.map((file) => (
+                    <tr key={file.name} className="hover:bg-gray-50">
+                      <td className="px-4 py-3 font-medium">{file.name}</td>
+                      <td className="px-4 py-3 text-gray-500">{(file.size / 1024).toFixed(1)} KB</td>
+                      <td className="px-4 py-3">
+                        <code className="text-xs bg-blue-50 text-blue-700 px-2 py-1 rounded font-mono">setInputFiles('{file.name}')</code>
+                      </td>
+                      <td className="px-4 py-3 text-gray-500">{new Date(file.updatedAt).toLocaleString('zh-CN')}</td>
+                      <td className="px-4 py-3">
+                        <button onClick={() => handleDeleteFile(file.name)} className="p-1.5 text-red-500 hover:bg-red-50 rounded" title="删除"><Trash2 size={16} /></button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <div className="mt-4 bg-blue-50 border border-blue-200 rounded-lg p-4 text-sm text-blue-700">
+            <p className="font-medium mb-2">使用说明</p>
+            <p>1. 在此页面上传测试文件（如招标文件 <code className="bg-blue-100 px-1 rounded">怀化.docx</code>）</p>
+            <p>2. 脚本中使用文件名即可：<code className="bg-blue-100 px-1 rounded">await page.locator('input[type=file]').setInputFiles('怀化.docx')</code></p>
+            <p>3. 执行时系统自动将文件名解析为服务器上的绝对路径</p>
+            <p className="mt-2 text-blue-600">提示：录制时如果录到了 click + setInputFiles 的冗余操作，在脚本编辑器中点击「智能优化」按钮自动修复。</p>
+          </div>
+        </div>
+      )}
+
+      {/* === Tab: Environments === */}
+      {activeTab === 'environments' && (
+        <div>
+          <div className="flex items-center justify-between mb-4">
+            <div>
+              <p className="text-sm text-gray-500">共 {environments.length} 个环境</p>
+              <p className="text-xs text-gray-400 mt-1">配置不同的测试环境（如生产、测试、预发布），执行脚本时可快速切换，系统自动替换URL。</p>
+            </div>
+            <button onClick={() => { setEditingEnv(null); setEnvForm({ name: '', base_url: '', color: '#3b82f6', is_default: false, variables: {} }); setShowEnvModal(true); }} className="btn btn-primary text-sm">
+              <Plus size={16} /> 添加环境
+            </button>
+          </div>
+
+          {/* 当前选中环境指示器 */}
+          {environments.length > 0 && (
+            <div className="mb-4">
+              <label className="text-xs font-medium text-gray-600 mb-2 block">当前执行环境（执行脚本时将使用该环境的URL）：</label>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  onClick={() => setActiveEnvId('')}
+                  className={`px-4 py-2 rounded-lg border-2 text-sm font-medium transition-all ${
+                    !activeEnvId ? 'border-gray-600 bg-gray-100 text-gray-800 shadow-sm' : 'border-gray-200 text-gray-500 hover:border-gray-300'
+                  }`}
+                >
+                  默认（项目URL）
+                </button>
+                {environments.map(env => (
+                  <button
+                    key={env.id}
+                    onClick={() => setActiveEnvId(env.id)}
+                    className={`px-4 py-2 rounded-lg border-2 text-sm font-medium transition-all flex items-center gap-2 ${
+                      activeEnvId === env.id ? 'shadow-sm' : 'hover:opacity-80'
+                    }`}
+                    style={{
+                      borderColor: activeEnvId === env.id ? env.color : '#e5e7eb',
+                      backgroundColor: activeEnvId === env.id ? env.color + '15' : 'white',
+                      color: activeEnvId === env.id ? env.color : '#6b7280'
+                    }}
+                  >
+                    <span className="w-3 h-3 rounded-full" style={{ backgroundColor: env.color }} />
+                    {env.name}
+                    {env.is_default ? <span className="text-xs opacity-60">（默认）</span> : null}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {environments.length === 0 ? (
+            <div className="card text-center py-16">
+              <Globe size={48} className="mx-auto text-gray-300 mb-4" />
+              <h3 className="text-lg font-medium text-gray-600">暂未配置环境</h3>
+              <p className="text-gray-400 mt-2 max-w-md mx-auto">
+                添加测试环境和生产环境，执行脚本时可一键切换，无需修改脚本代码。
+              </p>
+              <button onClick={() => { setEditingEnv(null); setEnvForm({ name: '测试环境', base_url: project?.base_url || '', color: '#f59e0b', is_default: false, variables: {} }); setShowEnvModal(true); }} className="mt-4 btn btn-primary text-sm">
+                <Plus size={16} /> 快速创建第一个环境
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {environments.map(env => (
+                <div key={env.id} className="card hover:shadow-md transition-shadow">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-3 flex-1">
+                      <div className="w-4 h-4 rounded-full flex-shrink-0" style={{ backgroundColor: env.color }} />
+                      <div className="flex-1">
+                        <div className="flex items-center gap-2">
+                          <h3 className="font-semibold">{env.name}</h3>
+                          {env.is_default && <span className="text-xs bg-blue-100 text-blue-700 px-2 py-0.5 rounded">默认</span>}
+                        </div>
+                        <p className="text-sm text-blue-600 mt-0.5 font-mono">{env.base_url}</p>
+                        {env.variables && Object.keys(env.variables).length > 0 && (
+                          <p className="text-xs text-gray-400 mt-1">环境变量: {Object.keys(env.variables).join(', ')}</p>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button onClick={() => openEditEnvModal(env)} className="p-2 text-blue-600 hover:bg-blue-50 rounded-lg" title="编辑"><Edit size={16} /></button>
+                      <button onClick={() => handleDeleteEnv(env.id)} className="p-2 text-red-600 hover:bg-red-50 rounded-lg" title="删除"><Trash2 size={16} /></button>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="mt-4 bg-blue-50 border border-blue-200 rounded-lg p-4 text-sm text-blue-700">
+            <p className="font-medium mb-2">使用说明</p>
+            <p>1. 添加环境并填写对应的URL地址（如测试环境 <code className="bg-blue-100 px-1 rounded">http://test.example.com</code>）</p>
+            <p>2. 在上方选择当前执行环境，或在脚本编辑器中执行时选择</p>
+            <p>3. 执行脚本时，系统自动将脚本中的项目URL（<code className="bg-blue-100 px-1 rounded">{project?.base_url}</code>）替换为所选环境的URL</p>
+            <p>4. 每个环境可配置独立的环境变量，会与项目全局变量合并（环境变量优先）</p>
+          </div>
+        </div>
+      )}
+
+      {/* === Tab: Members === */}
+      {activeTab === 'members' && (
+        <div>
+          <div className="flex items-center justify-between mb-4">
+            <div>
+              <p className="text-sm text-gray-500">共 {members.length} 位成员</p>
+              <p className="text-xs text-gray-400 mt-1">管理项目协作成员，被邀请的成员可以查看和操作项目中的脚本。</p>
+            </div>
+          </div>
+
+          {/* 添加成员 */}
+          <div className="card mb-4">
+            <h3 className="text-sm font-semibold mb-3 flex items-center gap-2"><UserPlus size={16} /> 邀请新成员</h3>
+            <div className="flex gap-2">
+              <div className="flex-1 relative">
+                <div className="flex items-center border rounded-lg bg-white overflow-hidden">
+                  <Search size={16} className="ml-3 text-gray-400" />
+                  <input
+                    type="text"
+                    value={memberSearch}
+                    onChange={(e) => handleSearchUsers(e.target.value)}
+                    placeholder="搜索用户名（输入已注册用户的用户名）"
+                    className="flex-1 px-3 py-2 text-sm focus:outline-none"
+                  />
+                </div>
+                {/* 搜索结果下拉 */}
+                {searchResults.length > 0 && (
+                  <div className="absolute top-full left-0 right-0 mt-1 bg-white border rounded-lg shadow-lg z-10 max-h-48 overflow-auto">
+                    {searchResults.map(user => (
+                      <button
+                        key={user.id}
+                        onClick={() => handleAddMember(user.username)}
+                        disabled={addingMember}
+                        className="w-full text-left px-4 py-2.5 hover:bg-blue-50 flex items-center justify-between text-sm border-b last:border-b-0"
+                      >
+                        <div>
+                          <span className="font-medium">{user.display_name || user.username}</span>
+                          <span className="text-gray-400 ml-2">@{user.username}</span>
+                        </div>
+                        <span className="text-blue-600 text-xs">+ 添加</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <select value={newMemberRole} onChange={(e) => setNewMemberRole(e.target.value)} className="px-3 py-2 border rounded-lg text-sm bg-white">
+                <option value="member">成员</option>
+                <option value="admin">管理员</option>
+                <option value="viewer">观察者</option>
+              </select>
+            </div>
+            <div className="mt-3 text-xs text-gray-400 space-y-1">
+              <p><strong>管理员</strong>：可管理脚本、执行测试、邀请成员</p>
+              <p><strong>成员</strong>：可管理脚本、执行测试</p>
+              <p><strong>观察者</strong>：只能查看项目和执行结果</p>
+            </div>
+          </div>
+
+          {/* 成员列表 */}
+          {members.length === 0 ? (
+            <div className="card text-center py-12">
+              <Users size={48} className="mx-auto text-gray-300 mb-4" />
+              <h3 className="text-lg font-medium text-gray-600">暂无协作成员</h3>
+              <p className="text-gray-400 mt-2">在上方搜索框中输入用户名来邀请成员加入项目</p>
+            </div>
+          ) : (
+            <div className="card">
+              <table className="w-full text-sm">
+                <thead className="bg-gray-50">
+                  <tr>
+                    <th className="px-4 py-3 text-left font-medium text-gray-600">成员</th>
+                    <th className="px-4 py-3 text-left font-medium text-gray-600">角色</th>
+                    <th className="px-4 py-3 text-left font-medium text-gray-600">加入时间</th>
+                    <th className="px-4 py-3 w-20"></th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  {members.map(m => (
+                    <tr key={m.id} className="hover:bg-gray-50">
+                      <td className="px-4 py-3">
+                        <div className="flex items-center gap-2">
+                          <div className="w-8 h-8 rounded-full bg-blue-100 text-blue-600 flex items-center justify-center text-sm font-medium">
+                            {(m.display_name || m.username || '?')[0].toUpperCase()}
+                          </div>
+                          <div>
+                            <p className="font-medium">{m.display_name || m.username}</p>
+                            <p className="text-xs text-gray-400">@{m.username}</p>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="px-4 py-3">
+                        {m.is_owner ? (
+                          <span className="inline-flex items-center gap-1 text-xs bg-amber-100 text-amber-700 px-2 py-1 rounded font-medium">
+                            <Crown size={12} /> 拥有者
+                          </span>
+                        ) : (
+                          <select
+                            value={m.role}
+                            onChange={(e) => handleUpdateMemberRole(m.id, e.target.value)}
+                            className="text-xs border rounded px-2 py-1 bg-white"
+                          >
+                            <option value="admin">管理员</option>
+                            <option value="member">成员</option>
+                            <option value="viewer">观察者</option>
+                          </select>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-gray-500">
+                        {m.created_at ? new Date(m.created_at).toLocaleString('zh-CN') : '—'}
+                      </td>
+                      <td className="px-4 py-3">
+                        {!m.is_owner && (
+                          <button onClick={() => handleRemoveMember(m.id, m.display_name || m.username)} className="p-1.5 text-red-500 hover:bg-red-50 rounded" title="移除">
+                            <Trash2 size={14} />
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
       )}
 
       {/* === Tab: Settings === */}
@@ -623,6 +1145,53 @@ export default function ProjectDetail() {
               <div className="flex gap-3 mt-6">
                 <button type="submit" disabled={!suiteForm.name || suiteForm.script_ids.length === 0} className="btn btn-primary flex-1 justify-center">{editingSuite ? '保存修改' : '创建套件'}</button>
                 <button type="button" onClick={() => setShowSuiteModal(false)} className="btn btn-secondary">取消</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Environment Modal */}
+      {showEnvModal && (
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
+          <div className="bg-white rounded-xl p-6 w-full max-w-lg mx-4 max-h-[90vh] overflow-auto">
+            <div className="flex items-center justify-between mb-6">
+              <h2 className="text-xl font-semibold">{editingEnv ? '编辑环境' : '添加环境'}</h2>
+              <button onClick={() => setShowEnvModal(false)} className="p-2 hover:bg-gray-100 rounded-lg"><X size={20} /></button>
+            </div>
+            <form onSubmit={handleSaveEnv}>
+              <div className="space-y-4">
+                <div>
+                  <label className="label">环境名称 *</label>
+                  <input type="text" className="input" value={envForm.name} onChange={(e) => setEnvForm({ ...envForm, name: e.target.value })} placeholder="例如：测试环境、预发布环境、生产环境" required />
+                </div>
+                <div>
+                  <label className="label">环境地址 (Base URL) *</label>
+                  <input type="text" className="input font-mono" value={envForm.base_url} onChange={(e) => setEnvForm({ ...envForm, base_url: e.target.value })} placeholder="https://test.example.com" required />
+                  <p className="text-xs text-gray-400 mt-1">执行脚本时，会将脚本中的项目URL自动替换为此地址</p>
+                </div>
+                <div className="flex gap-4">
+                  <div>
+                    <label className="label">标记颜色</label>
+                    <div className="flex gap-2 mt-1">
+                      {['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899'].map(c => (
+                        <button key={c} type="button" onClick={() => setEnvForm({ ...envForm, color: c })}
+                          className={`w-8 h-8 rounded-full border-2 transition-all ${envForm.color === c ? 'border-gray-800 scale-110' : 'border-transparent hover:scale-105'}`}
+                          style={{ backgroundColor: c }} />
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex items-end">
+                    <label className="flex items-center gap-2 cursor-pointer pb-1">
+                      <input type="checkbox" checked={envForm.is_default} onChange={(e) => setEnvForm({ ...envForm, is_default: e.target.checked })} className="w-4 h-4 text-blue-600 rounded" />
+                      <span className="text-sm">设为默认环境</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+              <div className="flex gap-3 mt-6">
+                <button type="submit" className="btn btn-primary flex-1 justify-center">{editingEnv ? '保存修改' : '创建环境'}</button>
+                <button type="button" onClick={() => setShowEnvModal(false)} className="btn btn-secondary">取消</button>
               </div>
             </form>
           </div>

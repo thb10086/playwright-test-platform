@@ -3,7 +3,7 @@ const router = express.Router();
 const db = require('../database');
 const { v4: uuidv4 } = require('uuid');
 
-// 获取当前用户的所有项目
+// 获取当前用户的所有项目（含自己创建的 + 被邀请的）
 router.get('/', (req, res) => {
   try {
     const userId = req.user.userId;
@@ -14,9 +14,10 @@ router.get('/', (req, res) => {
           JOIN scripts s ON e.script_id = s.id 
           WHERE s.project_id = p.id) as execution_count
       FROM projects p
-      WHERE (p.user_id = ? OR p.user_id IS NULL)
+      WHERE (p.user_id = ? OR p.user_id IS NULL
+             OR p.id IN (SELECT project_id FROM project_members WHERE user_id = ?))
       ORDER BY p.updated_at DESC
-    `).all(userId);
+    `).all(userId, userId);
     res.json(projects);
   } catch (error) {
     res.status(500).json({ error: error.message });

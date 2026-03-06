@@ -10,12 +10,19 @@
     "install-all": "npm install && cd client && npm install && npx playwright install chromium",
     "postinstall": "echo 请运行 npm run install-all 安装全部依赖"
   },
-  "keywords": ["playwright", "test", "automation", "codegen", "recorder"],
+  "keywords": [
+    "playwright",
+    "test",
+    "automation",
+    "codegen",
+    "recorder"
+  ],
   "license": "MIT",
   "dependencies": {
     "concurrently": "^8.2.2",
     "cors": "^2.8.5",
     "express": "^4.18.2",
+    "multer": "^2.0.2",
     "playwright": "^1.41.2",
     "socket.io": "^4.7.4",
     "sql.js": "^1.10.3",

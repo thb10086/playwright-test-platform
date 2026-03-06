@@ -17,6 +17,9 @@ async function startServer() {
   const recorderRoutes = require('./routes/recorder');
   const settingsRoutes = require('./routes/settings');
   const suitesRoutes = require('./routes/suites');
+  const testfilesRoutes = require('./routes/testfiles');
+  const environmentRoutes = require('./routes/environments');
+  const memberRoutes = require('./routes/members');
 
   const app = express();
   const server = http.createServer(app);
@@ -47,6 +50,9 @@ async function startServer() {
   app.use('/api/recorder', authMiddleware, recorderRoutes);
   app.use('/api/settings', authMiddleware, settingsRoutes);
   app.use('/api/suites', authMiddleware, suitesRoutes);
+  app.use('/api/testfiles', authMiddleware, testfilesRoutes);
+  app.use('/api/environments', authMiddleware, environmentRoutes);
+  app.use('/api/members', authMiddleware, memberRoutes);
 
   // Socket.IO连接处理
   io.on('connection', (socket) => {

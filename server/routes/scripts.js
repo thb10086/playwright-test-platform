@@ -192,4 +192,136 @@ router.put('/:id/content', (req, res) => {
   }
 });
 
+// ==================== 导出脚本 ====================
+
+// 导出单个脚本为 JSON（含元数据+配置+内容）
+router.get('/:id/export', (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const script = db.prepare(`
+      SELECT s.*, p.name as project_name, p.base_url
+      FROM scripts s
+      JOIN projects p ON s.project_id = p.id
+      WHERE s.id = ? AND (p.user_id = ? OR p.user_id IS NULL)
+    `).get(req.params.id, userId);
+    
+    if (!script) return res.status(404).json({ error: '脚本不存在' });
+    
+    const exportData = {
+      _format: 'playwright-test-platform-script',
+      _version: '1.0',
+      _exportedAt: new Date().toISOString(),
+      name: script.name,
+      description: script.description || '',
+      script_content: script.script_content,
+      script_type: script.script_type || 'playwright',
+      step_interval: script.step_interval,
+      timeout: script.timeout,
+      retry_count: script.retry_count,
+      source_project: script.project_name,
+      source_base_url: script.base_url
+    };
+    
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(script.name)}.json"`);
+    res.json(exportData);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// 导出单个脚本为 .js 文件（纯Playwright脚本）
+router.get('/:id/export/js', (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const script = db.prepare(`
+      SELECT s.*, p.name as project_name
+      FROM scripts s
+      JOIN projects p ON s.project_id = p.id
+      WHERE s.id = ? AND (p.user_id = ? OR p.user_id IS NULL)
+    `).get(req.params.id, userId);
+    
+    if (!script) return res.status(404).json({ error: '脚本不存在' });
+    
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(script.name)}.js"`);
+    res.send(script.script_content);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// 批量导出项目下所有脚本为 JSON
+router.get('/project/:projectId/export', (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const project = db.prepare('SELECT * FROM projects WHERE id = ? AND (user_id = ? OR user_id IS NULL)').get(req.params.projectId, userId);
+    if (!project) return res.status(404).json({ error: '项目不存在或无权限' });
+    
+    const scripts = db.prepare('SELECT * FROM scripts WHERE project_id = ?').all(req.params.projectId);
+    
+    const exportData = {
+      _format: 'playwright-test-platform-project-scripts',
+      _version: '1.0',
+      _exportedAt: new Date().toISOString(),
+      project_name: project.name,
+      project_base_url: project.base_url,
+      scripts: scripts.map(s => ({
+        name: s.name,
+        description: s.description || '',
+        script_content: s.script_content,
+        script_type: s.script_type || 'playwright',
+        step_interval: s.step_interval,
+        timeout: s.timeout,
+        retry_count: s.retry_count
+      }))
+    };
+    
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(project.name)}-scripts.json"`);
+    res.json(exportData);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ==================== 导入脚本 ====================
+
+// 导入脚本到项目（支持 JSON 和纯 JS 内容）
+router.post('/project/:projectId/import', (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const project = db.prepare('SELECT id FROM projects WHERE id = ? AND (user_id = ? OR user_id IS NULL)').get(req.params.projectId, userId);
+    if (!project) return res.status(404).json({ error: '项目不存在或无权限' });
+    
+    const { scripts: importScripts, script } = req.body;
+    
+    // 支持单个脚本导入
+    const toImport = importScripts || (script ? [script] : []);
+    if (toImport.length === 0) return res.status(400).json({ error: '没有可导入的脚本数据' });
+    
+    const imported = [];
+    for (const s of toImport) {
+      const name = s.name || '导入的脚本';
+      const content = s.script_content;
+      if (!content) continue;
+      
+      const id = uuidv4();
+      db.prepare(`
+        INSERT INTO scripts (id, project_id, name, description, script_content, script_type, step_interval, timeout, retry_count)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        id, req.params.projectId, name, s.description || '',
+        content, s.script_type || 'playwright',
+        s.step_interval || null, s.timeout || null, s.retry_count || null
+      );
+      imported.push({ id, name });
+    }
+    
+    res.status(201).json({ message: `成功导入 ${imported.length} 个脚本`, scripts: imported });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 module.exports = router;

@@ -8,7 +8,8 @@ import {
   Clock,
   AlertTriangle,
   Image,
-  Play
+  Play,
+  StopCircle
 } from 'lucide-react';
 import { api } from '../utils/api';
 
@@ -17,6 +18,7 @@ export default function ExecutionDetail() {
   const { socket } = useOutletContext();
   const [execution, setExecution] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [stopping, setStopping] = useState(false);
 
   useEffect(() => {
     fetchExecution();
@@ -62,6 +64,8 @@ export default function ExecutionDetail() {
         return <span className="status-failed flex items-center gap-1"><XCircle size={14} />失败</span>;
       case 'running':
         return <span className="status-running flex items-center gap-1 animate-pulse"><Clock size={14} />运行中</span>;
+      case 'aborted':
+        return <span className="status-failed flex items-center gap-1"><StopCircle size={14} />已中止</span>;
       default:
         return <span className="status-pending flex items-center gap-1"><Clock size={14} />待执行</span>;
     }
@@ -114,11 +118,29 @@ export default function ExecutionDetail() {
               目标URL: {execution.base_url}
             </p>
           </div>
-          <div className="text-right">
-            <p className="text-3xl font-bold text-gray-800">
-              {formatDuration(execution.duration)}
-            </p>
-            <p className="text-sm text-gray-500">总耗时</p>
+          <div className="text-right flex items-center gap-4">
+            {execution.status === 'running' && (
+              <button
+                onClick={async () => {
+                  setStopping(true);
+                  try {
+                    await api.post(`/api/executions/stop/${id}`);
+                  } catch (e) { console.error(e); }
+                  finally { setStopping(false); }
+                }}
+                disabled={stopping}
+                className="px-4 py-2 bg-red-500 hover:bg-red-600 text-white rounded-lg flex items-center gap-2 text-sm font-medium disabled:opacity-50"
+              >
+                <StopCircle size={16} />
+                {stopping ? '中止中...' : '中止执行'}
+              </button>
+            )}
+            <div>
+              <p className="text-3xl font-bold text-gray-800">
+                {formatDuration(execution.duration)}
+              </p>
+              <p className="text-sm text-gray-500">总耗时</p>
+            </div>
           </div>
         </div>
       </div>

@@ -21,6 +21,7 @@ export default function ScriptEditor() {
   });
   const [environments, setEnvironments] = useState([]);
   const [activeEnvId, setActiveEnvId] = useState('');
+  const [useUserData, setUseUserData] = useState(false);
 
   useEffect(() => {
     fetchScript();
@@ -119,7 +120,8 @@ export default function ScriptEditor() {
         stepInterval: config.step_interval,
         timeout: config.timeout,
         retryCount: config.retry_count,
-        environmentId: activeEnvId || undefined
+        environmentId: activeEnvId || undefined,
+        useUserData
       });
       toast.success(headless ? '脚本开始静默执行' : '脚本开始可视化执行');
       navigate(`/executions/${data.executionId}`);
@@ -206,6 +208,15 @@ export default function ScriptEditor() {
               </div>
             </div>
             <div className="h-6 w-px bg-gray-300" />
+            <label className="flex items-center gap-1.5 text-sm text-gray-600 cursor-pointer" title="使用持久化浏览器上下文，保留Cookie和登录状态">
+              <input
+                type="checkbox"
+                checked={useUserData}
+                onChange={(e) => setUseUserData(e.target.checked)}
+                className="rounded border-gray-300"
+              />
+              保留登录态
+            </label>
             <button 
               onClick={() => handleRun(true)}
               disabled={running}

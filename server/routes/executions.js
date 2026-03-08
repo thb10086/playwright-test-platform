@@ -196,11 +196,24 @@ async function executeScriptWithPreScript(executionId, script, io, headless = tr
       if (!fs.existsSync(userDataDir)) {
         fs.mkdirSync(userDataDir, { recursive: true });
       }
-      context = await chromium.launchPersistentContext(userDataDir, {
-        headless: headless,
-        args: launchArgs,
-        ...contextOptions
-      });
+      // 持久化上下文不一定支持 recordVideo，单独处理
+      const persistentOptions = { ...contextOptions };
+      try {
+        context = await chromium.launchPersistentContext(userDataDir, {
+          headless: headless,
+          args: launchArgs,
+          ...persistentOptions
+        });
+      } catch (persistErr) {
+        // recordVideo 可能不兼容，移除后重试
+        console.log('[持久化上下文] 首次启动失败，移除recordVideo后重试:', persistErr.message.substring(0, 80));
+        delete persistentOptions.recordVideo;
+        context = await chromium.launchPersistentContext(userDataDir, {
+          headless: headless,
+          args: launchArgs,
+          ...persistentOptions
+        });
+      }
       browser = context.browser ? context.browser() : null;
     } else {
       browser = await chromium.launch({
@@ -365,11 +378,12 @@ async function executeScriptWithPreScript(executionId, script, io, headless = tr
       }
       
       if (success) {
-        // 截图
+        // 截图（使用 currentPage 而非固定 page，支持多页面场景）
         const screenshotPath = path.join(screenshotsDir, `${executionId}_step${stepNumber}.png`);
         let actualScreenshotPath = null;
         try {
-          await page.screenshot({ path: screenshotPath });
+          const screenshotPage = currentPage.isClosed() ? page : currentPage;
+          await screenshotPage.screenshot({ path: screenshotPath });
           actualScreenshotPath = screenshotPath;
         } catch (screenshotErr) {
           console.log(`步骤 ${stepNumber} 成功但截图失败: ${screenshotErr.message}`);
@@ -392,7 +406,8 @@ async function executeScriptWithPreScript(executionId, script, io, headless = tr
         const screenshotPath = path.join(screenshotsDir, `${executionId}_step${stepNumber}_error.png`);
         let actualScreenshotPath = null;
         try {
-          await page.screenshot({ path: screenshotPath });
+          const screenshotPage = currentPage.isClosed() ? page : currentPage;
+          await screenshotPage.screenshot({ path: screenshotPath });
           actualScreenshotPath = screenshotPath;
         } catch (screenshotErr) {
           console.log(`步骤 ${stepNumber} 失败截图也失败（页面可能已关闭）: ${screenshotErr.message}`);
@@ -434,7 +449,7 @@ async function executeScriptWithPreScript(executionId, script, io, headless = tr
     const startTime = db.prepare('SELECT start_time FROM executions WHERE id = ?').get(executionId).start_time;
     const duration = new Date(endTime) - new Date(startTime);
     
-    await context.close();
+    // 注意：不在此处关闭 context/browser，统一由 finally 块处理，避免双重关闭
     const videoPath = path.join(videosDir, `${executionId}.webm`);
     
     db.prepare(`

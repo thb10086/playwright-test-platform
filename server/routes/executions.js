@@ -9,8 +9,10 @@ const fs = require('fs');
 // 确保截图目录存在
 const screenshotsDir = path.join(__dirname, '../../data/screenshots');
 const videosDir = path.join(__dirname, '../../data/videos');
+const browserProfilesDir = path.join(__dirname, '../../data/browser-profiles');
 if (!fs.existsSync(screenshotsDir)) fs.mkdirSync(screenshotsDir, { recursive: true });
 if (!fs.existsSync(videosDir)) fs.mkdirSync(videosDir, { recursive: true });
+if (!fs.existsSync(browserProfilesDir)) fs.mkdirSync(browserProfilesDir, { recursive: true });
 
 // 活跃执行跟踪（用于中止功能）
 const activeExecutions = new Map();
@@ -81,7 +83,8 @@ router.post('/run/:scriptId', async (req, res) => {
     stepInterval,
     timeout,
     retryCount,
-    environmentId
+    environmentId,
+    useUserData = false
   } = req.body;
   
   try {
@@ -99,7 +102,8 @@ router.post('/run/:scriptId', async (req, res) => {
     const execConfig = {
       stepInterval: stepInterval ?? script.step_interval ?? 500,
       timeout: timeout ?? script.timeout ?? 30000,
-      retryCount: retryCount ?? script.retry_count ?? 0
+      retryCount: retryCount ?? script.retry_count ?? 0,
+      useUserData: useUserData
     };
     
     const executionId = uuidv4();
@@ -166,32 +170,65 @@ function replaceEnvVars(content, envVars) {
 // 核心执行函数：支持前置脚本 + 环境变量
 async function executeScriptWithPreScript(executionId, script, io, headless = true, config = {}, preScriptId = null, envVars = {}) {
   let browser = null;
+  let context = null;
   const stepInterval = config.stepInterval || 500;
   const timeout = config.timeout || 30000;
   const maxRetries = config.retryCount || 0;
+  const useUserData = config.useUserData || false; // 是否使用持久化浏览器上下文
   
   try {
     io.emit('execution:start', { executionId, config: { stepInterval, timeout, maxRetries } });
     
-    browser = await chromium.launch({
-      headless: headless,
-      args: headless ? [] : ['--start-maximized', '--window-size=1920,1080']
-    });
-    
-    // 注册活跃执行（用于中止功能）
-    activeExecutions.set(executionId, { browser, aborted: false });
-    
-    const context = await browser.newContext({
+    // === 浏览器启动 ===
+    const launchArgs = headless ? [] : ['--start-maximized', '--window-size=1920,1080'];
+    const contextOptions = {
       viewport: headless ? { width: 1920, height: 1080 } : null,
       userAgent: headless ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' : undefined,
       recordVideo: {
         dir: videosDir,
         size: { width: 1920, height: 1080 }
       }
-    });
+    };
     
-    const page = await context.newPage();
+    if (useUserData) {
+      // 持久化上下文：复用 Chrome 登录态/Cookie
+      const userDataDir = path.join(__dirname, '../../data/browser-profiles', script.project_id || 'default');
+      if (!fs.existsSync(userDataDir)) {
+        fs.mkdirSync(userDataDir, { recursive: true });
+      }
+      context = await chromium.launchPersistentContext(userDataDir, {
+        headless: headless,
+        args: launchArgs,
+        ...contextOptions
+      });
+      browser = context.browser ? context.browser() : null;
+    } else {
+      browser = await chromium.launch({
+        headless: headless,
+        args: launchArgs
+      });
+      context = await browser.newContext(contextOptions);
+    }
+    
+    // 注册活跃执行（用于中止功能）
+    activeExecutions.set(executionId, { browser, context, aborted: false });
+    
+    const page = useUserData ? context.pages()[0] || await context.newPage() : await context.newPage();
     page.setDefaultTimeout(timeout);
+    
+    // === 多页面管理 ===
+    const pages = new Map();
+    pages.set('page', page);
+    let pageCounter = 0;
+    
+    // 监听新页面打开事件（点击 target="_blank" 链接等）
+    context.on('page', (newPage) => {
+      pageCounter++;
+      const varName = `page${pageCounter}`;
+      pages.set(varName, newPage);
+      newPage.setDefaultTimeout(timeout);
+      console.log(`[多页面] 新页面已打开，注册为 ${varName}`);
+    });
     
     // 捕获浏览器 console 日志
     const consoleLogs = [];
@@ -237,6 +274,51 @@ async function executeScriptWithPreScript(executionId, script, io, headless = tr
         throw new Error('执行已被用户中止');
       }
       
+      // === 多页面特殊操作处理 ===
+      if (step.action === 'waitForNewPage') {
+        // 等待新页面打开（已通过 context.on('page') 自动注册）
+        const targetVar = step.pageVar;
+        if (!pages.has(targetVar)) {
+          // 等待新页面出现
+          const newPage = await context.waitForEvent('page', { timeout });
+          pages.set(targetVar, newPage);
+          newPage.setDefaultTimeout(timeout);
+          console.log(`[多页面] waitForEvent 注册 ${targetVar}`);
+        }
+        continue;
+      }
+      
+      if (step.action === 'getPageByIndex') {
+        const allPages = context.pages();
+        const idx = step.pageIndex || 0;
+        if (idx < allPages.length) {
+          pages.set(step.pageVar, allPages[idx]);
+          console.log(`[多页面] pages()[${idx}] 注册为 ${step.pageVar}`);
+        }
+        continue;
+      }
+      
+      if (step.action === 'pageClose') {
+        const targetPage = pages.get(step.pageVar);
+        if (targetPage && !targetPage.isClosed()) {
+          await targetPage.close();
+          pages.delete(step.pageVar);
+          console.log(`[多页面] ${step.pageVar} 已关闭`);
+        }
+        continue;
+      }
+      
+      // 根据 step.pageVar 选择正确的 page 对象
+      let currentPage = pages.get(step.pageVar || 'page') || page;
+      // 如果目标页面已关闭，回退到最后一个活跃页面
+      if (currentPage.isClosed()) {
+        const activePagesEntries = [...pages.entries()].filter(([, p]) => !p.isClosed());
+        if (activePagesEntries.length > 0) {
+          currentPage = activePagesEntries[activePagesEntries.length - 1][1];
+          console.log(`[多页面] ${step.pageVar} 已关闭，回退到活跃页面`);
+        }
+      }
+      
       // 步骤间隔等待
       if (stepNumber > 1 && stepInterval > 0) {
         await new Promise(resolve => setTimeout(resolve, stepInterval));
@@ -273,7 +355,7 @@ async function executeScriptWithPreScript(executionId, script, io, headless = tr
             await new Promise(resolve => setTimeout(resolve, 1000)); // 重试前等待1秒
           }
           
-          await executeStep(page, step, script.base_url, timeout);
+          await executeStep(currentPage, step, script.base_url, timeout);
           success = true;
           break;
         } catch (e) {
@@ -387,8 +469,15 @@ async function executeScriptWithPreScript(executionId, script, io, headless = tr
     
   } finally {
     activeExecutions.delete(executionId);
-    if (browser) {
-      await browser.close();
+    try {
+      if (browser) {
+        await browser.close();
+      } else if (context) {
+        // 持久化上下文模式：没有独立 browser 对象，关闭 context 即可
+        await context.close();
+      }
+    } catch (closeErr) {
+      console.log('关闭浏览器/上下文时出错:', closeErr.message);
     }
   }
 }
@@ -401,9 +490,34 @@ function parseScriptSteps(scriptContent) {
   for (const line of lines) {
     const trimmedLine = line.trim();
     if (!trimmedLine || trimmedLine.startsWith('//') || trimmedLine.startsWith('import') || 
-        trimmedLine.startsWith('const') || trimmedLine.startsWith('await browser') ||
-        trimmedLine.startsWith('await context') || trimmedLine === '}' || trimmedLine === '});' ||
+        trimmedLine === '}' || trimmedLine === '});' ||
         trimmedLine.includes('browser.close') || trimmedLine.includes('context.close')) {
+      continue;
+    }
+    
+    // 跳过浏览器/上下文创建语句（但不跳过新页面赋值）
+    if ((trimmedLine.startsWith('const') || trimmedLine.startsWith('await browser') || 
+         trimmedLine.startsWith('await context')) && !trimmedLine.includes('waitForEvent')) {
+      // 检测新页面赋值: const page1 = await context.waitForEvent('page') 等
+      const newPageMatch = trimmedLine.match(/const\s+(page\d+)\s*=\s*await\s+(\w+)\.waitForEvent\(['"]page['"]\)/);
+      if (newPageMatch) {
+        steps.push({ action: 'waitForNewPage', pageVar: newPageMatch[1], rawLine: trimmedLine });
+      }
+      // 检测: const page1 = context.pages()[1] 等
+      const pagesMatch = trimmedLine.match(/const\s+(page\d+)\s*=\s*(\w+)\.pages\(\)\[(\d+)\]/);
+      if (pagesMatch) {
+        steps.push({ action: 'getPageByIndex', pageVar: pagesMatch[1], pageIndex: parseInt(pagesMatch[3]), rawLine: trimmedLine });
+      }
+      continue;
+    }
+    
+    // 提取页面变量名: page.xxx / page1.xxx / page2.xxx
+    const pageVarMatch = trimmedLine.match(/(?:await\s+)?(page\d*)\./);
+    const pageVar = pageVarMatch ? pageVarMatch[1] : 'page';
+    
+    // 处理 page.close() — 页面关闭操作
+    if (trimmedLine.match(/page\d*\.close\(\)/)) {
+      steps.push({ action: 'pageClose', pageVar, rawLine: trimmedLine });
       continue;
     }
     
@@ -594,9 +708,14 @@ function parseScriptSteps(scriptContent) {
         steps.push({ action: 'press', value: match[1] });
       }
     }
-    // 兜底：包含 await page. 的未知行也保留
-    else if (trimmedLine.includes('await page.') || trimmedLine.includes('await context.')) {
+    // 兜底：包含 await page/page1/page2. 的未知行也保留
+    else if (/await\s+page\d*\./.test(trimmedLine) || trimmedLine.includes('await context.')) {
       steps.push({ action: 'custom', rawLine: trimmedLine });
+    }
+    
+    // 给本轮新增的 step 统一注入 pageVar（避免逐个修改每处 push）
+    if (steps.length > 0 && !steps[steps.length - 1].pageVar) {
+      steps[steps.length - 1].pageVar = pageVar;
     }
   }
   
@@ -651,8 +770,12 @@ function buildLocatorFromRawLine(page, rawLine) {
 
   // 1. 基础 locator 构建
   if (rawLine.includes('getByRole')) {
-    const m = rawLine.match(/getByRole\(['"]([^'"]+)['"](?:,\s*\{\s*name:\s*['"]([^'"]+)['"]\s*\})?/);
-    if (m) locator = page.getByRole(m[1], m[2] ? { name: m[2] } : undefined);
+    const m = rawLine.match(/getByRole\(['"]([^'"]+)['"](?:,\s*\{\s*name:\s*['"]([^'"]+)['"](?:,\s*exact:\s*(true|false))?\s*\})?/);
+    if (m) {
+      const opts = m[2] ? { name: m[2] } : undefined;
+      if (opts && m[3] === 'true') opts.exact = true;
+      locator = page.getByRole(m[1], opts);
+    }
   } else if (rawLine.includes('getByLabel')) {
     const m = rawLine.match(/getByLabel\(['"]([^'"]+)['"]/);
     if (m) locator = page.getByLabel(m[1]);
@@ -792,15 +915,16 @@ async function executeLocatorAction(locator, rawLine, timeout) {
     try {
       await locator.click({ timeout: Math.min(timeout, 5000) });
     } catch (clickErr) {
-      // 降级: 通过 evaluate 直接调用 DOM click
+      // 降级: 通过 evaluate 直接调用 DOM click（使用 .first() 防止 strict mode）
       console.log('[降级] click失败，尝试JS注入点击:', clickErr.message.substring(0, 80));
+      const safeLocator = locator.first();
       try {
-        await locator.evaluate(el => el.click());
+        await safeLocator.evaluate(el => el.click());
         console.log('[降级] JS注入点击成功');
       } catch (evalErr) {
         // 最后尝试 dispatchEvent
         console.log('[降级] evaluate click也失败，尝试dispatchEvent:', evalErr.message.substring(0, 80));
-        await locator.dispatchEvent('click');
+        await safeLocator.dispatchEvent('click');
       }
     }
   } else if (rawLine.includes('.fill(')) {
@@ -809,10 +933,11 @@ async function executeLocatorAction(locator, rawLine, timeout) {
     try {
       await locator.fill(fillValue, { timeout: Math.min(timeout, 5000) });
     } catch (fillErr) {
-      // 降级: 通过 evaluate 直接注入值
+      // 降级: 通过 evaluate 直接注入值（使用 .first() 防止 strict mode）
       console.log('[降级] fill失败，尝试JS注入填充:', fillErr.message.substring(0, 80));
+      const safeLocator = locator.first();
       try {
-        await locator.evaluate((el, val) => {
+        await safeLocator.evaluate((el, val) => {
           el.value = val;
           el.dispatchEvent(new Event('input', { bubbles: true }));
           el.dispatchEvent(new Event('change', { bubbles: true }));
@@ -821,8 +946,8 @@ async function executeLocatorAction(locator, rawLine, timeout) {
       } catch (evalErr) {
         // 最后降级: force fill via focus + type
         console.log('[降级] JS注入也失败，尝试focus+type:', evalErr.message.substring(0, 80));
-        await locator.focus({ timeout });
-        await locator.page().keyboard.type(fillValue);
+        await safeLocator.focus({ timeout });
+        await safeLocator.page().keyboard.type(fillValue);
       }
     }
   } else if (rawLine.includes('.press(')) {
@@ -1131,9 +1256,11 @@ router.post('/stop/:executionId', (req, res) => {
     // 标记为中止
     execState.aborted = true;
     
-    // 强制关闭浏览器
+    // 强制关闭浏览器/上下文
     if (execState.browser) {
       execState.browser.close().catch(() => {});
+    } else if (execState.context) {
+      execState.context.close().catch(() => {});
     }
     
     res.json({ message: '执行中止请求已发送' });

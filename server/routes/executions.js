@@ -12,6 +12,9 @@ const videosDir = path.join(__dirname, '../../data/videos');
 if (!fs.existsSync(screenshotsDir)) fs.mkdirSync(screenshotsDir, { recursive: true });
 if (!fs.existsSync(videosDir)) fs.mkdirSync(videosDir, { recursive: true });
 
+// 活跃执行跟踪（用于中止功能）
+const activeExecutions = new Map();
+
 // 获取脚本的所有执行记录
 router.get('/script/:scriptId', (req, res) => {
   try {
@@ -175,8 +178,12 @@ async function executeScriptWithPreScript(executionId, script, io, headless = tr
       args: headless ? [] : ['--start-maximized', '--window-size=1920,1080']
     });
     
+    // 注册活跃执行（用于中止功能）
+    activeExecutions.set(executionId, { browser, aborted: false });
+    
     const context = await browser.newContext({
       viewport: headless ? { width: 1920, height: 1080 } : null,
+      userAgent: headless ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' : undefined,
       recordVideo: {
         dir: videosDir,
         size: { width: 1920, height: 1080 }
@@ -185,6 +192,12 @@ async function executeScriptWithPreScript(executionId, script, io, headless = tr
     
     const page = await context.newPage();
     page.setDefaultTimeout(timeout);
+    
+    // 捕获浏览器 console 日志
+    const consoleLogs = [];
+    page.on('console', msg => {
+      consoleLogs.push({ type: msg.type(), text: msg.text(), timestamp: new Date().toISOString() });
+    });
     
     // === 前置脚本执行（如登录） ===
     if (preScriptId && preScriptId !== script.id) {
@@ -217,6 +230,12 @@ async function executeScriptWithPreScript(executionId, script, io, headless = tr
     for (const step of steps) {
       stepNumber++;
       const stepId = uuidv4();
+      
+      // 检查是否被中止
+      const execState = activeExecutions.get(executionId);
+      if (execState && execState.aborted) {
+        throw new Error('执行已被用户中止');
+      }
       
       // 步骤间隔等待
       if (stepNumber > 1 && stepInterval > 0) {
@@ -266,12 +285,18 @@ async function executeScriptWithPreScript(executionId, script, io, headless = tr
       if (success) {
         // 截图
         const screenshotPath = path.join(screenshotsDir, `${executionId}_step${stepNumber}.png`);
-        await page.screenshot({ path: screenshotPath });
+        let actualScreenshotPath = null;
+        try {
+          await page.screenshot({ path: screenshotPath });
+          actualScreenshotPath = screenshotPath;
+        } catch (screenshotErr) {
+          console.log(`步骤 ${stepNumber} 成功但截图失败: ${screenshotErr.message}`);
+        }
         
         // 更新步骤状态
         db.prepare(`
           UPDATE execution_steps SET status = 'success', screenshot_path = ? WHERE id = ?
-        `).run(screenshotPath, stepId);
+        `).run(actualScreenshotPath, stepId);
         
         io.emit('execution:step', { 
           executionId, 
@@ -283,13 +308,19 @@ async function executeScriptWithPreScript(executionId, script, io, headless = tr
       } else {
         // 步骤执行失败（所有重试都失败）
         const screenshotPath = path.join(screenshotsDir, `${executionId}_step${stepNumber}_error.png`);
-        await page.screenshot({ path: screenshotPath });
+        let actualScreenshotPath = null;
+        try {
+          await page.screenshot({ path: screenshotPath });
+          actualScreenshotPath = screenshotPath;
+        } catch (screenshotErr) {
+          console.log(`步骤 ${stepNumber} 失败截图也失败（页面可能已关闭）: ${screenshotErr.message}`);
+        }
         
         db.prepare(`
           UPDATE execution_steps 
           SET status = 'failed', error_message = ?, screenshot_path = ? 
           WHERE id = ?
-        `).run(lastError.message, screenshotPath, stepId);
+        `).run(lastError.message, actualScreenshotPath, stepId);
         
         // 创建异常记录
         const alertId = uuidv4();
@@ -338,20 +369,24 @@ async function executeScriptWithPreScript(executionId, script, io, headless = tr
     
   } catch (error) {
     const endTime = new Date().toISOString();
+    const execState = activeExecutions.get(executionId);
+    const wasAborted = execState && execState.aborted;
+    const finalStatus = wasAborted ? 'aborted' : 'failed';
     
     db.prepare(`
       UPDATE executions 
-      SET status = 'failed', end_time = ?, error_message = ?, result = 'failed'
+      SET status = ?, end_time = ?, error_message = ?, result = 'failed'
       WHERE id = ?
-    `).run(endTime, error.message, executionId);
+    `).run(finalStatus, endTime, error.message, executionId);
     
     io.emit('execution:complete', { 
       executionId, 
-      status: 'failed',
+      status: finalStatus,
       error: error.message 
     });
     
   } finally {
+    activeExecutions.delete(executionId);
     if (browser) {
       await browser.close();
     }
@@ -654,6 +689,159 @@ function buildLocatorFromRawLine(page, rawLine) {
   return locator;
 }
 
+// ========== 自愈选择器引擎 ==========
+// 当原始选择器失败时，自动尝试降级策略找到目标元素
+async function selfHealingLocate(page, rawLine, originalLocator, timeout) {
+  const healTimeout = Math.min(timeout, 5000); // 自愈尝试用较短超时
+
+  // 从 rawLine 中提取线索
+  const nameMatch = rawLine.match(/name:\s*['"]([^'"]+)['"]/);
+  const textMatch = rawLine.match(/getByText\(['"]([^'"]+)['"]/);
+  const labelMatch = rawLine.match(/getByLabel\(['"]([^'"]+)['"]/);
+  const placeholderMatch = rawLine.match(/getByPlaceholder\(['"]([^'"]+)['"]/);
+  const roleMatch = rawLine.match(/getByRole\(['"]([^'"]+)['"]/);
+
+  const strategies = [];
+
+  // 策略1: 如果有 name 属性，尝试用 getByText 做模糊匹配（取前10个字符）
+  if (nameMatch) {
+    const partialText = nameMatch[1].substring(0, 10);
+    strategies.push({
+      name: `getByText(部分匹配: "${partialText}...")`,
+      locator: page.getByText(partialText, { exact: false }).first()
+    });
+  }
+
+  // 策略2: 如果是 getByRole，尝试只用 role 不带 name
+  if (roleMatch && nameMatch) {
+    strategies.push({
+      name: `getByRole('${roleMatch[1]}') 不限name`,
+      locator: page.getByRole(roleMatch[1]).first()
+    });
+  }
+
+  // 策略3: 如果有文本，尝试部分匹配
+  if (textMatch) {
+    const partialText = textMatch[1].substring(0, 10);
+    strategies.push({
+      name: `getByText(部分: "${partialText}...")`,
+      locator: page.getByText(partialText, { exact: false }).first()
+    });
+  }
+
+  // 策略4: placeholder 回退
+  if (placeholderMatch) {
+    strategies.push({
+      name: `CSS [placeholder*="${placeholderMatch[1].substring(0, 8)}"]`,
+      locator: page.locator(`[placeholder*="${placeholderMatch[1].substring(0, 8)}"]`).first()
+    });
+  }
+
+  // 策略5: label 回退
+  if (labelMatch) {
+    strategies.push({
+      name: `getByLabel(部分: "${labelMatch[1].substring(0, 10)}")`,
+      locator: page.getByLabel(labelMatch[1].substring(0, 10), { exact: false }).first()
+    });
+  }
+
+  // 策略6: 如果是 textbox/searchbox role，尝试常见 CSS 选择器
+  if (roleMatch && ['textbox', 'searchbox'].includes(roleMatch[1])) {
+    strategies.push(
+      { name: 'CSS input[type=text]:visible', locator: page.locator('input[type="text"]:visible').first() },
+      { name: 'CSS input[type=search]:visible', locator: page.locator('input[type="search"]:visible').first() },
+      { name: 'CSS textarea:visible', locator: page.locator('textarea:visible').first() },
+      { name: 'CSS input:not([type]):visible', locator: page.locator('input:not([type]):visible').first() }
+    );
+  }
+
+  // 策略7: 如果是 button role，尝试常见按钮选择器
+  if (roleMatch && ['button', 'link'].includes(roleMatch[1])) {
+    if (nameMatch) {
+      strategies.push(
+        { name: `CSS button含文本"${nameMatch[1].substring(0, 6)}"`, locator: page.locator(`button:has-text("${nameMatch[1].substring(0, 6)}")`).first() },
+        { name: `CSS a含文本"${nameMatch[1].substring(0, 6)}"`, locator: page.locator(`a:has-text("${nameMatch[1].substring(0, 6)}")`).first() },
+        { name: `CSS [type=submit]`, locator: page.locator('[type="submit"]').first() }
+      );
+    }
+  }
+
+  for (const strategy of strategies) {
+    try {
+      const count = await strategy.locator.count();
+      if (count > 0) {
+        // 验证元素可见
+        const isVisible = await strategy.locator.isVisible();
+        if (isVisible) {
+          console.log(`[自愈选择器] 成功! 使用策略: ${strategy.name}`);
+          return strategy.locator;
+        }
+      }
+    } catch (e) {
+      // 继续下一个策略
+    }
+  }
+
+  console.log('[自愈选择器] 所有降级策略均失败');
+  return null;
+}
+
+// 对 locator 执行指定操作
+async function executeLocatorAction(locator, rawLine, timeout) {
+  if (rawLine.includes('.click(')) {
+    try {
+      await locator.click({ timeout: Math.min(timeout, 5000) });
+    } catch (clickErr) {
+      // 降级: 通过 evaluate 直接调用 DOM click
+      console.log('[降级] click失败，尝试JS注入点击:', clickErr.message.substring(0, 80));
+      try {
+        await locator.evaluate(el => el.click());
+        console.log('[降级] JS注入点击成功');
+      } catch (evalErr) {
+        // 最后尝试 dispatchEvent
+        console.log('[降级] evaluate click也失败，尝试dispatchEvent:', evalErr.message.substring(0, 80));
+        await locator.dispatchEvent('click');
+      }
+    }
+  } else if (rawLine.includes('.fill(')) {
+    const fillMatch = rawLine.match(/\.fill\(['"]([^'"]*)['"]\)/);
+    const fillValue = fillMatch?.[1] || '';
+    try {
+      await locator.fill(fillValue, { timeout: Math.min(timeout, 5000) });
+    } catch (fillErr) {
+      // 降级: 通过 evaluate 直接注入值
+      console.log('[降级] fill失败，尝试JS注入填充:', fillErr.message.substring(0, 80));
+      try {
+        await locator.evaluate((el, val) => {
+          el.value = val;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        }, fillValue);
+        console.log('[降级] JS注入填充成功');
+      } catch (evalErr) {
+        // 最后降级: force fill via focus + type
+        console.log('[降级] JS注入也失败，尝试focus+type:', evalErr.message.substring(0, 80));
+        await locator.focus({ timeout });
+        await locator.page().keyboard.type(fillValue);
+      }
+    }
+  } else if (rawLine.includes('.press(')) {
+    const pressMatch = rawLine.match(/\.press\(['"]([^'"]+)['"]\)/);
+    await locator.press(pressMatch?.[1] || '', { timeout });
+  } else if (rawLine.includes('.hover(')) {
+    await locator.hover({ timeout });
+  } else if (rawLine.includes('.check(')) {
+    await locator.check({ timeout });
+  } else if (rawLine.includes('.uncheck(')) {
+    await locator.uncheck({ timeout });
+  } else if (rawLine.includes('.selectOption(')) {
+    const selMatch = rawLine.match(/\.selectOption\(['"]([^'"]*)['"]\)/);
+    await locator.selectOption(selMatch?.[1] || '', { timeout });
+  } else {
+    throw new Error(`不支持的自愈操作: ${rawLine}`);
+  }
+}
+
 // 执行单个步骤
 async function executeStep(page, step, baseUrl, timeout = 30000) {
   
@@ -674,29 +862,11 @@ async function executeStep(page, step, baseUrl, timeout = 30000) {
             await smartSetInputFiles(page, locator, fileMatch[1], timeout);
             return;
           }
-        } else if (rawLine.includes('.click(')) {
-          await locator.click({ timeout });
-          return;
-        } else if (rawLine.includes('.fill(')) {
-          const fillMatch = rawLine.match(/\.fill\(['"]([^'"]*)['"]\)/);
-          await locator.fill(fillMatch?.[1] || '', { timeout });
-          return;
-        } else if (rawLine.includes('.press(')) {
-          const pressMatch = rawLine.match(/\.press\(['"]([^'"]+)['"]\)/);
-          await locator.press(pressMatch?.[1] || '', { timeout });
-          return;
-        } else if (rawLine.includes('.hover(')) {
-          await locator.hover({ timeout });
-          return;
-        } else if (rawLine.includes('.check(')) {
-          await locator.check({ timeout });
-          return;
-        } else if (rawLine.includes('.uncheck(')) {
-          await locator.uncheck({ timeout });
-          return;
-        } else if (rawLine.includes('.selectOption(')) {
-          const selMatch = rawLine.match(/\.selectOption\(['"]([^'"]*)['"]\)/);
-          await locator.selectOption(selMatch?.[1] || '', { timeout });
+        } else if (rawLine.includes('.click(') || rawLine.includes('.fill(') || 
+                   rawLine.includes('.press(') || rawLine.includes('.hover(') ||
+                   rawLine.includes('.check(') || rawLine.includes('.uncheck(') ||
+                   rawLine.includes('.selectOption(')) {
+          await executeLocatorAction(locator, rawLine, timeout);
           return;
         } else if (rawLine.includes('.waitFor(')) {
           const stateMatch = rawLine.match(/state:\s*['"]([^'"]+)['"]/);
@@ -705,9 +875,25 @@ async function executeStep(page, step, baseUrl, timeout = 30000) {
           return;
         }
       } catch (e) {
-        console.log('通过locator执行失败，尝试基本操作:', e.message);
-        // 对于 setInputFiles 失败，不要吞掉错误，直接抛出（smartSetInputFiles 内部已有完整回退）
+        console.log('通过locator执行失败，尝试自愈选择器:', e.message);
+        // 对于 setInputFiles 失败，不要吞掉错误，直接抛出
         if (rawLine.includes('.setInputFiles(')) throw e;
+        // 对于 waitFor 失败，不尝试自愈
+        if (rawLine.includes('.waitFor(')) throw e;
+
+        // === 自愈选择器尝试 ===
+        try {
+          const healedLocator = await selfHealingLocate(page, rawLine, locator, timeout);
+          if (healedLocator) {
+            await executeLocatorAction(healedLocator, rawLine, timeout);
+            console.log('[自愈选择器] 操作执行成功');
+            return;
+          }
+        } catch (healError) {
+          console.log('[自愈选择器] 自愈操作也失败:', healError.message);
+        }
+        // 自愈也失败，抛出原始错误
+        throw e;
       }
     }
   }
@@ -922,6 +1108,35 @@ router.get('/alerts/all', (req, res) => {
       LIMIT 100
     `).all(userId);
     res.json(alerts);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// 中止执行
+router.post('/stop/:executionId', (req, res) => {
+  try {
+    const { executionId } = req.params;
+    const execState = activeExecutions.get(executionId);
+    
+    if (!execState) {
+      // 检查是否已完成
+      const exec = db.prepare('SELECT status FROM executions WHERE id = ?').get(executionId);
+      if (exec && (exec.status === 'success' || exec.status === 'failed' || exec.status === 'aborted')) {
+        return res.json({ message: '执行已结束', status: exec.status });
+      }
+      return res.status(404).json({ error: '执行不存在或已结束' });
+    }
+    
+    // 标记为中止
+    execState.aborted = true;
+    
+    // 强制关闭浏览器
+    if (execState.browser) {
+      execState.browser.close().catch(() => {});
+    }
+    
+    res.json({ message: '执行中止请求已发送' });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }

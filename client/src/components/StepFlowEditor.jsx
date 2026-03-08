@@ -562,8 +562,6 @@ export function optimizeSteps(steps) {
     const next = i + 1 < steps.length ? steps[i + 1] : null;
 
     // 模式1: click + setInputFiles 同一元素 → 删除click，保留upload
-    // 录制器会先录click（弹出文件对话框），再录setInputFiles（选文件）
-    // 回放时click会阻塞，所以必须删除
     if (curr.action === 'click' && next && next.action === 'upload' && sameSelector(curr.selector, next.selector)) {
       log.push(`优化: 移除文件上传前的冗余点击 (#${i + 1} click → #${i + 2} upload 同一元素)`);
       result.push(next);
@@ -579,8 +577,7 @@ export function optimizeSteps(steps) {
       continue;
     }
 
-    // 模式3: click + press 同一元素(如Tab) → 通常冗余，但保留（可能有意义）
-    // 模式4: 连续两次click同一元素 → 去重
+    // 模式3: 连续两次click同一元素 → 去重
     if (curr.action === 'click' && next && next.action === 'click' && sameSelector(curr.selector, next.selector)) {
       log.push(`优化: 移除重复点击 (#${i + 1} 与 #${i + 2} 同一元素)`);
       result.push(next);
@@ -588,9 +585,44 @@ export function optimizeSteps(steps) {
       continue;
     }
 
+    // 模式4: 连续fill同一输入框 → 只保留最后一次
+    if (curr.action === 'fill' && next && next.action === 'fill' && sameSelector(curr.selector, next.selector)) {
+      log.push(`优化: 移除重复填写 (#${i + 1} 被 #${i + 2} 覆盖，同一输入框)`);
+      i++;
+      continue;
+    }
+
+    // 模式5: 连续goto同一URL → 去重
+    if (curr.action === 'navigate' && next && next.action === 'navigate' && curr.value === next.value) {
+      log.push(`优化: 移除重复导航 (#${i + 1} 与 #${i + 2} 相同URL)`);
+      i++;
+      continue;
+    }
+
+    // 模式6: 极短等待(< 100ms) → 移除
+    if (curr.action === 'wait' && parseInt(curr.value) < 100) {
+      log.push(`优化: 移除无效等待 (#${i + 1} 仅 ${curr.value}ms)`);
+      i++;
+      continue;
+    }
+
     result.push(curr);
     i++;
   }
+
+  // 选择器健康检查（警告，不删除步骤）
+  result.forEach((step, idx) => {
+    const sel = step.selector || step.rawCode || '';
+    // 检测含超长中文文本的选择器（可能是动态内容）
+    const chineseMatch = sel.match(/name:\s*['"]([^'"]{15,})['"]/);
+    if (chineseMatch && /[\u4e00-\u9fa5]{5,}/.test(chineseMatch[1])) {
+      log.push(`⚠ 警告: 步骤 #${idx + 1} 选择器含长中文文本"${chineseMatch[1].substring(0, 15)}..."，可能不稳定`);
+    }
+    // 检测含数字ID的选择器
+    if (/id=["'][^"']*\d{4,}[^"']*["']/.test(sel)) {
+      log.push(`⚠ 警告: 步骤 #${idx + 1} 选择器含数字ID，可能是动态生成的`);
+    }
+  });
 
   // 为每个step重新生成id
   result.forEach((step, idx) => {
